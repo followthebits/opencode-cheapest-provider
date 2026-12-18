@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local backups and caches
+*.bak
+*.bak.*
+.cache/
+node_modules/
+*.zip
+
+# Local OpenCode state / secrets
+opencode.jsonc
+auth.json
+*.db

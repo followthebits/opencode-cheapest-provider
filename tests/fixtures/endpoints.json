@@ -1,0 +1,108 @@
+{
+  "data": {
+    "id": "test/model",
+    "name": "Test Model",
+    "endpoints": [
+      {
+        "provider_name": "Cheap Cache",
+        "tag": "cheap/fp8",
+        "quantization": "fp8",
+        "service_tier": "default",
+        "context_length": 1048576,
+        "max_completion_tokens": 400000,
+        "uptime_last_1d": 100.0,
+        "supported_parameters": ["tools", "tool_choice"],
+        "pricing": {
+          "prompt": "0.00000005",
+          "input_cache_read": "0.000000001",
+          "completion": "0.0000002"
+        }
+      },
+      {
+        "provider_name": "Pricey Cache",
+        "tag": "pricey/fp8",
+        "quantization": "fp8",
+        "service_tier": "default",
+        "context_length": 1048576,
+        "max_completion_tokens": 400000,
+        "uptime_last_1d": 99.0,
+        "supported_parameters": ["tools", "tool_choice"],
+        "pricing": {
+          "prompt": "0.00000002",
+          "input_cache_read": "0.00000001",
+          "completion": "0.0000005"
+        }
+      },
+      {
+        "provider_name": "No Cache Price",
+        "tag": "nocache/fp8",
+        "quantization": "fp8",
+        "context_length": 1048576,
+        "max_completion_tokens": 400000,
+        "uptime_last_1d": 99.0,
+        "supported_parameters": ["tools", "tool_choice"],
+        "pricing": {
+          "prompt": "0.00000004",
+          "completion": "0.0000003"
+        }
+      },
+      {
+        "provider_name": "Flex Tier",
+        "tag": "flex/fp8",
+        "quantization": "fp8",
+        "service_tier": "flex",
+        "context_length": 1048576,
+        "max_completion_tokens": 400000,
+        "uptime_last_1d": 99.5,
+        "supported_parameters": ["tools", "tool_choice"],
+        "pricing": {
+          "prompt": "0.0000003",
+          "input_cache_read": "0.00000001",
+          "completion": "0.000001"
+        }
+      },
+      {
+        "provider_name": "Low Uptime",
+        "tag": "low-uptime/fp8",
+        "quantization": "fp8",
+        "context_length": 1048576,
+        "max_completion_tokens": 400000,
+        "uptime_last_1d": 10.0,
+        "supported_parameters": ["tools", "tool_choice"],
+        "pricing": {
+          "prompt": "0.000000001",
+          "input_cache_read": "0.000000001",
+          "completion": "0.000000001"
+        }
+      },
+      {
+        "provider_name": "No Tools",
+        "tag": "no-tools/fp8",
+        "quantization": "fp8",
+        "context_length": 1048576,
+        "max_completion_tokens": 400000,
+        "uptime_last_1d": 100.0,
+        "supported_parameters": ["tools"],
+        "pricing": {
+          "prompt": "0.000000001",
+          "input_cache_read": "0.000000001",
+          "completion": "0.000000001"
+        }
+      },
+      {
+        "provider_name": "Small Output",
+        "tag": "small-output/fp8",
+        "quantization": "fp8",
+        "context_length": 1048576,
+        "max_completion_tokens": 1000,
+        "uptime_last_1d": 100.0,
+        "supported_parameters": ["tools", "tool_choice"],
+        "pricing": {
+          "prompt": "0.000000001",
+          "input_cache_read": "0.000000001",
+          "completion": "0.000000001"
+        }
+      }
+    ]
+  }
+}
