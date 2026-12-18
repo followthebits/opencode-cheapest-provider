@@ -58,12 +58,21 @@ fi
 
 say "installing wrapper to $WRAPPER"
 "$PYTHON" - "$REPO_DIR/wrapper.sh" "$WRAPPER" "$SCRIPT" "$CONFIG" "$PYTHON" <<'PY'
+import re
+import shlex
 import sys
 from pathlib import Path
 
 template, target, script, config, python = sys.argv[1:6]
 text = Path(template).read_text(encoding="utf-8")
-text = text.replace("@CHECK@", script).replace("@CONFIG@", config).replace("@PYTHON@", python)
+values = {
+    "@CHECK@": shlex.quote(script),
+    "@CONFIG@": shlex.quote(config),
+    "@PYTHON@": shlex.quote(python),
+}
+text = re.sub(r"@(?:CHECK|CONFIG|PYTHON)@", lambda m: values[m.group(0)], text)
+if re.search(r"@(?:CHECK|CONFIG|PYTHON)@", text):
+    raise SystemExit("unreplaced placeholder in wrapper template")
 Path(target).write_text(text, encoding="utf-8")
 PY
 chmod 0755 "$WRAPPER"
@@ -78,17 +87,27 @@ if [ -f "$SHIM" ] && ! grep -q "cheapest-provider shim" "$SHIM" 2>/dev/null; the
     cp -p "$SHIM" "$backup"
     warn "existing non-shim $SHIM was backed up to $backup"
 fi
-{
-    printf '%s\n' '#!/usr/bin/env bash'
-    printf '%s\n' '# cheapest-provider shim (installed by install.sh)'
-    printf 'PYTHON="${OPENCODE_CHEAPEST_PYTHON:-%s}"\n' "$PYTHON"
-    printf 'exec "$PYTHON" "%s" "$@"\n' "$SCRIPT"
-} > "$SHIM"
+mkdir -p "$(dirname "$SHIM")"
+"$PYTHON" - "$SHIM" "$SCRIPT" "$PYTHON" <<'PY'
+import shlex
+import sys
+from pathlib import Path
+
+shim, script, python = sys.argv[1:4]
+text = (
+    "#!/usr/bin/env bash\n"
+    "# cheapest-provider shim (installed by install.sh)\n"
+    'PYTHON="${OPENCODE_CHEAPEST_PYTHON:-}"\n'
+    f'[ -n "$PYTHON" ] || PYTHON={shlex.quote(python)}\n'
+    f'exec "$PYTHON" {shlex.quote(script)} "$@"\n'
+)
+Path(shim).write_text(text, encoding="utf-8")
+PY
 chmod 0755 "$SHIM"
 
 if [ ! -f "$CONFIG" ]; then
     mkdir -p "$CONFIG_DIR"
-    printf '{\n  "$schema": "https://opencode.ai/config.json"\n}\n' > "$CONFIG"
+    ( umask 077; printf '{\n  "$schema": "https://opencode.ai/config.json"\n}\n' > "$CONFIG" )
     say "created $CONFIG"
 fi
 

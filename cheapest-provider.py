@@ -29,12 +29,14 @@ import re
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_DIR = SCRIPT_DIR.parent
@@ -51,6 +53,19 @@ TIER_PRIORITY = "priority"
 # cannot produce that many tokens are removed by OpenRouter before routing.
 OPENCODE_MAX_OUTPUT = 256_000
 VERSION = "0.3.0"
+
+
+def safe_text(value) -> str:
+    """Sanitize text for terminal output: drop control/format characters."""
+    out = []
+    for ch in str(value):
+        if ch in "\r\n\t":
+            out.append(" ")
+            continue
+        if unicodedata.category(ch) in ("Cc", "Cf"):
+            continue
+        out.append(ch)
+    return "".join(out)
 
 
 # --------------------------------------------------------------------------
@@ -462,12 +477,38 @@ def insert_provider_order(block: str, new_order: list[str]) -> str | None:
     return _insert_member(block, start, end, _json_member("body", {"provider": routing}, indent), indent)
 
 
-def _write_atomic(path: Path, text: str) -> None:
-    mode = path.stat().st_mode
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+def _file_mode(path: Path, default: int = 0o600) -> int:
+    try:
+        return path.stat().st_mode & 0o7777
+    except OSError:
+        return default
+
+
+def _write_atomic(path: Path, text: str, mode: int | None = None) -> None:
+    """Write text via a secure temp file in the same directory, then replace."""
+    if mode is None:
+        mode = _file_mode(path)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    tmp = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if fd != -1:
+            os.close(fd)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def update_order_in_config(path: Path, updates) -> dict[str, bool]:
@@ -530,6 +571,10 @@ def set_default_model(path: Path, ref: str) -> bool:
 # Adding / removing models
 # --------------------------------------------------------------------------
 
+OPENROUTER_HOSTS = {"openrouter.ai", "www.openrouter.ai"}
+MODEL_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
+
+
 def parse_model_slug(value: str, provider: str = "openrouter") -> str:
     """Accept an openrouter.ai URL or a bare `author/model` slug."""
     raw = value.strip()
@@ -539,17 +584,40 @@ def parse_model_slug(value: str, provider: str = "openrouter") -> str:
     first_seg = raw.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].lower()
     if "://" in raw:
         parsed = urlparse(raw)
+        if parsed.scheme.lower() != "https":
+            raise RuntimeError(f"expected an https://openrouter.ai URL, got: {value}")
     elif "." in first_seg:
         # scheme-less URL such as openrouter.ai/<author>/<model>
         parsed = urlparse("https://" + raw)
     if parsed is not None:
-        host = (parsed.netloc or "").lower()
-        if "openrouter.ai" not in host and "openrouter" not in host:
+        if parsed.username is not None or parsed.password is not None:
+            raise RuntimeError(f"unexpected credentials in OpenRouter URL: {value}")
+        host = (parsed.hostname or "").lower()
+        if host not in OPENROUTER_HOSTS:
             raise RuntimeError(f"expected an openrouter.ai URL, got: {value}")
-        path = unquote(parsed.path)
+        try:
+            port = parsed.port
+        except ValueError:
+            raise RuntimeError(f"invalid port in OpenRouter URL: {value}")
+        if port not in (None, 443):
+            raise RuntimeError(f"unexpected port in OpenRouter URL: {value}")
+        raw_path = parsed.path
     else:
-        path = raw.split("?", 1)[0].split("#", 1)[0]
-    parts = [seg for seg in path.strip("/").split("/") if seg]
+        raw_path = raw.split("?", 1)[0].split("#", 1)[0]
+
+    parts: list[str] = []
+    for segment in raw_path.strip("/").split("/"):
+        if not segment:
+            continue
+        decoded = unquote(segment)
+        if (
+            not decoded
+            or decoded in {".", ".."}
+            or any(ch in decoded for ch in "/\\")
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded)
+        ):
+            raise RuntimeError(f"invalid OpenRouter model slug in {value!r}")
+        parts.append(decoded)
     while parts and parts[0].lower() in {"api", "v1", "models", "model"}:
         parts.pop(0)
     while parts and parts[-1].lower() in {"providers", "endpoints", "api", "chat"}:
@@ -559,7 +627,10 @@ def parse_model_slug(value: str, provider: str = "openrouter") -> str:
             f"could not find an OpenRouter model slug in {value!r}; "
             "expected e.g. https://openrouter.ai/<author>/<model>"
         )
-    return f"{parts[0]}/{parts[1]}"
+    author, model = parts[0], parts[1]
+    if not MODEL_SEGMENT_RE.match(author) or not MODEL_SEGMENT_RE.match(model):
+        raise RuntimeError(f"invalid OpenRouter model slug in {value!r}")
+    return f"{author}/{model}"
 
 
 def display_name_for(slug: str) -> str:
@@ -573,12 +644,29 @@ def backup_config(path: Path) -> Path | None:
     if not path.exists():
         return None
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup = path.with_name(f"{path.name}.bak.{stamp}")
-    n = 1
-    while backup.exists():
-        backup = path.with_name(f"{path.name}.bak.{stamp}-{n}")
-        n += 1
-    shutil.copy2(path, backup)
+    mode = _file_mode(path)
+    data = path.read_bytes()
+    n = 0
+    while True:
+        suffix = f"-{n}" if n else ""
+        backup = path.with_name(f"{path.name}.bak.{stamp}{suffix}")
+        try:
+            fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            break
+        except FileExistsError:
+            n += 1
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(backup, mode)
+    except BaseException:
+        try:
+            backup.unlink()
+        except OSError:
+            pass
+        raise
     return backup
 
 
@@ -1039,9 +1127,7 @@ def save_ratio_override(path: Path, value: str) -> dict:
     except (argparse.ArgumentTypeError, ValueError) as exc:
         raise RuntimeError(f"invalid ratio {value!r}: {exc}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps({"ratio": value.strip()}, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    _write_atomic(path, json.dumps({"ratio": value.strip()}, indent=2) + "\n", mode=0o600)
     return ratio
 
 
@@ -1143,6 +1229,16 @@ def weighted_cost(price: dict, ratio: dict) -> float:
 # OpenRouter
 # --------------------------------------------------------------------------
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so credentials cannot be forwarded to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RuntimeError(f"refusing HTTP redirect ({code}) from {req.full_url}")
+
+
+_HTTP_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def http_json(url: str, data: dict | None = None, key: str | None = None) -> dict:
     headers = {
         "User-Agent": "opencode-cheapest-provider/1.0",
@@ -1157,10 +1253,10 @@ def http_json(url: str, data: dict | None = None, key: str | None = None) -> dic
         headers["Authorization"] = f"Bearer {key}"
     req = urllib.request.Request(url, data=body, headers=headers, method="POST" if body else "GET")
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with _HTTP_OPENER.open(req, timeout=30) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:500]
+        detail = safe_text(exc.read().decode(errors="replace")[:500])
         raise RuntimeError(f"HTTP {exc.code} from {url}: {detail}") from exc
 
 
@@ -1194,13 +1290,11 @@ def fetch_endpoints(model_id: str, from_file: str | None, cache_dir: Path | None
     if offline:
         raise RuntimeError(f"offline and no cached endpoints for {model_id}")
 
-    payload = http_json(f"{API_BASE}/models/{model_id}/endpoints")
+    payload = http_json(f"{API_BASE}/models/{quote(model_id, safe='/:')}/endpoints")
     if cache:
         try:
             cache.parent.mkdir(parents=True, exist_ok=True)
-            tmp = cache.with_name(cache.name + ".tmp")
-            tmp.write_text(json.dumps(payload), encoding="utf-8")
-            os.replace(tmp, cache)
+            _write_atomic(cache, json.dumps(payload), mode=0o600)
         except OSError:
             pass
     return _endpoints_from(payload)
@@ -1223,7 +1317,9 @@ def endpoint_uptime(endpoint: dict) -> float | None:
 
 
 def endpoint_label(endpoint: dict) -> str:
-    return f"{endpoint.get('provider_name')} [{endpoint.get('tag') or endpoint.get('name')}]"
+    provider = safe_text(endpoint.get("provider_name"))
+    tag = safe_text(endpoint.get("tag") or endpoint.get("name"))
+    return f"{provider} [{tag}]"
 
 
 def model_output_limit(path: Path, provider: str, model_id: str) -> int:
@@ -1367,11 +1463,15 @@ def print_table(rows, best, pick, top, skipped, ratio, count, args, source=None)
     for i, r in enumerate(rows[:top], 1):
         mark = " " if r is not best else "*"
         chosen = " <-- config" if r is pick else ""
+        provider = safe_text(r["provider"])
+        tier = safe_text(r["tier"])
+        quant = safe_text(r["quant"] or "-")
+        tag = safe_text(r["tag"])
         print(
-            f"{i:>2}{mark} {r['provider'][:18]:<18} {r['tier']:<8} {str(r['quant'] or '-'):<7} "
+            f"{i:>2}{mark} {provider[:18]:<18} {tier:<8} {quant:<7} "
             f"{r['price']['input'] * 1e6:>8.4f} {r['price']['cache_read'] * 1e6:>10.5f} "
             f"{r['price']['output'] * 1e6:>8.3f} {r['weighted']:>10.5f} "
-            f"{fmt_uptime(r['uptime']):>8}  {r['tag']}{chosen}"
+            f"{fmt_uptime(r['uptime']):>8}  {tag}{chosen}"
         )
     if len(rows) > top:
         print(f"  ... {len(rows) - top} more")
@@ -1380,7 +1480,8 @@ def print_table(rows, best, pick, top, skipped, ratio, count, args, source=None)
         print("filtered: " + ", ".join(f"{k}={v}" for k, v in skipped.items() if v))
 
     if source:
-        label = f"{count} messages, {source}" if count else source
+        source_text = safe_text(source)
+        label = f"{count} messages, {source_text}" if count else source_text
     else:
         label = f"{count} messages" if count else "fallback defaults"
     print(
@@ -1494,7 +1595,7 @@ def chart_weighted(result: dict, top: int, width: int, color: bool, ascii_mode: 
     for i, r in enumerate(rows, 1):
         mark = "*" if r is result["best"] else " "
         chosen = (" <-" if ascii_mode else " ◀") if r is result["pick"] else ""
-        name = f"{r['provider']} [{r['tag']}]"
+        name = f"{safe_text(r['provider'])} [{safe_text(r['tag'])}]"
         if len(name) > 34:
             name = name[:33] + "…"
         bar = paint(draw_bar(r["weighted"], worst, width, ascii_mode, best),
@@ -1532,7 +1633,7 @@ def chart_stack(result: dict, top: int, width: int, color: bool, ascii_mode: boo
                 continue
             glyph = letter if (ascii_mode or not color) else "█"
             drawn.append(paint(glyph * cell, colour, color))
-        name = f"{r['provider']} [{r['tag']}]"
+        name = f"{safe_text(r['provider'])} [{safe_text(r['tag'])}]"
         if len(name) > 28:
             name = name[:27] + "…"
         detail = "  ".join(
@@ -1554,8 +1655,8 @@ def render_comparison(results: list[dict], color: bool) -> None:
     print(header)
     print("  " + "-" * (len(header) - 2))
     for r in results:
-        label = descriptor(r["model_id"])
-        cheapest = f"{r['best']['provider']} [{r['best']['tag']}]"
+        label = safe_text(descriptor(r["model_id"]))
+        cheapest = f"{safe_text(r['best']['provider'])} [{safe_text(r['best']['tag'])}]"
         if len(cheapest) > 34:
             cheapest = cheapest[:33] + "…"
         price = r["best"]["price"]
@@ -1608,7 +1709,7 @@ def chart_duel(results: list[dict], width: int, color: bool, ascii_mode: bool) -
     best = min(r["best"]["weighted"] for r in results)
     worst = max(r["best"]["weighted"] for r in results)
     base = results[0]
-    labels = [descriptor(r["model_id"]) for r in results]
+    labels = [safe_text(descriptor(r["model_id"])) for r in results]
     pad = max(len(label) for label in labels)
     print("cheapest cost, weighted $/M (lower is better)")
     for r, label in zip(results, labels):
@@ -1621,7 +1722,7 @@ def chart_duel(results: list[dict], width: int, color: bool, ascii_mode: bool) -
             pct = percent_diff(w, base["best"]["weighted"])
             if abs(pct) >= 0.05:
                 delta = paint(f"{pct:+.1f}%".rjust(8), "green" if pct < 0 else "red", color)
-        tag = f"  {r['best']['provider']} [{r['best']['tag']}]"
+        tag = f"  {safe_text(r['best']['provider'])} [{safe_text(r['best']['tag'])}]"
         print(f"  {label:<{pad}}  {bar}  {w:.5f}{tag}  {delta}".rstrip())
 
     if len(results) > 1:
@@ -1631,7 +1732,8 @@ def chart_duel(results: list[dict], width: int, color: bool, ascii_mode: bool) -
             if r is cheapest:
                 continue
             pct = percent_diff(cheapest["best"]["weighted"], r["best"]["weighted"])
-            a, b = descriptor(cheapest["model_id"]), descriptor(r["model_id"])
+            a = safe_text(descriptor(cheapest["model_id"]))
+            b = safe_text(descriptor(r["model_id"]))
             if abs(pct) < 0.05:
                 print(f"  {a} and {b} cost the same at your token mix.")
             elif pct < 0:
@@ -1702,7 +1804,7 @@ def print_result_lines(result: dict, args) -> None:
     update = result["config_update"]
     if update:
         state = "updated" if update["changed"] else "unchanged"
-        print(f"order {state}: {', '.join(update['order'])}")
+        print(f"order {state}: {', '.join(safe_text(tag) for tag in update['order'])}")
 
 
 def model_json(result: dict, args) -> dict:
@@ -1855,9 +1957,10 @@ def main(argv=None) -> int:
         if not cfg_path.exists():
             if args.add:
                 cfg_path.parent.mkdir(parents=True, exist_ok=True)
-                cfg_path.write_text(
+                _write_atomic(
+                    cfg_path,
                     '{\n  "$schema": "https://opencode.ai/config.json"\n}\n',
-                    encoding="utf-8",
+                    mode=0o600,
                 )
             elif args.list_refs:
                 return 0
@@ -2069,13 +2172,14 @@ def main(argv=None) -> int:
                 ]}, indent=2))
             else:
                 print("configured models:")
-                pad = max((len(descriptor(r["model_id"])) for r in results), default=4)
-                for r in results:
+                labels = [safe_text(descriptor(r["model_id"])) for r in results]
+                pad = max((len(label) for label in labels), default=4)
+                for label, r in zip(labels, results):
                     b = r["best"]
                     print(
-                        f"  {descriptor(r['model_id']):<{pad}}  "
-                        f"{r['provider_id']}/{r['model_id']:<48} "
-                        f"{b['provider']} [{b['tag']}]  ${b['weighted']:.5f}/M"
+                        f"  {label:<{pad}}  "
+                        f"{safe_text(r['provider_id'])}/{safe_text(r['model_id']):<48} "
+                        f"{safe_text(b['provider'])} [{safe_text(b['tag'])}]  ${b['weighted']:.5f}/M"
                     )
             return 0
 
@@ -2194,14 +2298,14 @@ def main(argv=None) -> int:
         else:
             if multi:
                 detailed = bool({"compare", "weighted", "stack"} & charts) or not charts
-                labels = ", ".join(descriptor(r["model_id"]) for r in results)
-                source = shared_source
+                labels = ", ".join(safe_text(descriptor(r["model_id"])) for r in results)
+                source = safe_text(shared_source)
                 if shared_count:
                     source += f", {shared_count} messages"
                 if "duel" in charts and not detailed:
-                    short = shared_source
+                    short = safe_text(shared_source)
                     if shared_count:
-                        origin = descriptor(short) if short in {r["model_id"] for r in results} else short
+                        origin = safe_text(descriptor(short)) if short in {r["model_id"] for r in results} else short
                         short = f"{shared_count} msgs on {origin}"
                     else:
                         parts = [
@@ -2215,7 +2319,9 @@ def main(argv=None) -> int:
                     print(f"comparing {labels}  |  ratio: {short}  |  weighted $/M of the cheapest endpoint")
                     print()
                 else:
-                    print("models: " + ", ".join(f"{r['provider_id']}/{r['model_id']}" for r in results))
+                    print("models: " + ", ".join(
+                        f"{safe_text(r['provider_id'])}/{safe_text(r['model_id'])}" for r in results
+                    ))
                     print(
                         f"ratio ({source}): input {fmt_pct(shared_ratio['input'])} | "
                         f"cache read {fmt_pct(shared_ratio['cache_read'])} | "
@@ -2224,11 +2330,11 @@ def main(argv=None) -> int:
                     )
                     limits = sorted({r["max_output"] for r in results})
                     limit_text = f"{limits[0]:,}" if len(limits) == 1 else ", ".join(
-                        f"{descriptor(r['model_id'])} >= {r['max_output']:,}" for r in results
+                        f"{safe_text(descriptor(r['model_id']))} >= {r['max_output']:,}" for r in results
                     )
                     print(
                         f"filters: uptime >= {args.min_uptime:g}% | max_completion_tokens: "
-                        f"{limit_text} | {', '.join(required) or 'no required params'}"
+                        f"{limit_text} | {', '.join(safe_text(p) for p in required) or 'no required params'}"
                     )
                     print()
                 if "duel" in charts:
@@ -2236,7 +2342,8 @@ def main(argv=None) -> int:
                     for r in results:
                         if r["verdict"] is False:
                             print()
-                            print(f"{descriptor(r['model_id'])}  {r['provider_id']}/{r['model_id']}")
+                            print(f"{safe_text(descriptor(r['model_id']))}  "
+                                  f"{safe_text(r['provider_id'])}/{safe_text(r['model_id'])}")
                             print_result_lines(r, args)
                 if detailed:
                     if "duel" in charts:
@@ -2245,7 +2352,8 @@ def main(argv=None) -> int:
                         render_comparison(results, color)
                     for r in results:
                         print()
-                        print(f"{descriptor(r['model_id'])}  {r['provider_id']}/{r['model_id']}")
+                        print(f"{safe_text(descriptor(r['model_id']))}  "
+                              f"{safe_text(r['provider_id'])}/{safe_text(r['model_id'])}")
                         if "weighted" in charts:
                             chart_weighted(r, top, width, color, ascii_mode)
                         if "stack" in charts:
@@ -2257,12 +2365,13 @@ def main(argv=None) -> int:
                         print_result_lines(r, args)
                         if probe_result and r is results[0]:
                             print()
-                            print(f"probe: {probe_result['model']} x{len(probe_result['attempts'])}")
+                            print(f"probe: {safe_text(probe_result['model'])} x{len(probe_result['attempts'])}")
                             for a in probe_result["attempts"]:
                                 if a.get("error"):
-                                    print(f"  error: {a['error']}")
+                                    print(f"  error: {safe_text(a['error'])}")
                                 else:
-                                    print(f"  served by: {a.get('provider')} (tier={a.get('service_tier') or 'default'})")
+                                    print(f"  served by: {safe_text(a.get('provider'))} "
+                                          f"(tier={safe_text(a.get('service_tier') or 'default')})")
                             if probe_ok is True:
                                 print("probe verdict: OK - actual provider is within tolerance of the weighted cheapest.")
                             elif probe_ok is False:
@@ -2271,12 +2380,12 @@ def main(argv=None) -> int:
                                 print("probe verdict: could not determine (no provider in response).")
             else:
                 r = results[0]
-                print(f"model: {r['provider_id']}/{r['model_id']}")
+                print(f"model: {safe_text(r['provider_id'])}/{safe_text(r['model_id'])}")
                 provider_options = r["options"].get("provider") or {}
                 if provider_options:
                     print(f"config provider options: {json.dumps(provider_options)}")
                 if r["service_tier"]:
-                    print(f"config service tier: {r['service_tier']}")
+                    print(f"config service tier: {safe_text(r['service_tier'])}")
                 print()
                 print_table(r["rows"], r["best"], r["pick"], top, r["skipped"], r["ratio"], r["count"], args,
                             source=r["ratio_source"])
@@ -2284,12 +2393,13 @@ def main(argv=None) -> int:
                 print_result_lines(r, args)
                 if probe_result:
                     print()
-                    print(f"probe: {probe_result['model']} x{len(probe_result['attempts'])}")
+                    print(f"probe: {safe_text(probe_result['model'])} x{len(probe_result['attempts'])}")
                     for a in probe_result["attempts"]:
                         if a.get("error"):
-                            print(f"  error: {a['error']}")
+                            print(f"  error: {safe_text(a['error'])}")
                         else:
-                            print(f"  served by: {a.get('provider')} (tier={a.get('service_tier') or 'default'})")
+                            print(f"  served by: {safe_text(a.get('provider'))} "
+                                  f"(tier={safe_text(a.get('service_tier') or 'default')})")
                     if probe_ok is True:
                         print("probe verdict: OK - actual provider is within tolerance of the weighted cheapest.")
                     elif probe_ok is False:
@@ -2321,7 +2431,7 @@ def main(argv=None) -> int:
         return 0
 
     except (RuntimeError, OSError, json.JSONDecodeError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {safe_text(exc)}", file=sys.stderr)
         return 2
 
 

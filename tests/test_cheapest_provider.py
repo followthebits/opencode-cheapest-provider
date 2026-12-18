@@ -1,10 +1,12 @@
 import contextlib
+import http.server
 import importlib.util
 import io
 import json
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -215,6 +217,15 @@ class UrlTests(unittest.TestCase):
             "example.com/deepseek/deepseek-v4.1-flash-1214",
             "https://openrouter.ai/only-one-segment",
             "https://openrouter.ai/",
+            "https://openrouter.evil.com/deepseek/deepseek-v4.1-flash-1214",
+            "https://openrouter.ai.evil.com/deepseek/deepseek-v4.1-flash-1214",
+            "https://notopenrouter.com/deepseek/deepseek-v4.1-flash-1214",
+            "https://user:pass@openrouter.ai/deepseek/deepseek-v4.1-flash-1214",
+            "http://openrouter.ai/deepseek/deepseek-v4.1-flash-1214",
+            "https://openrouter.ai/deepseek%2F..%2Fother/model",
+            "https://openrouter.ai/../other/model",
+            "https://openrouter.ai/deepseek/deepseek%0A-v4",
+            "https://openrouter.ai/deepseek/deepseek%00-v4",
         ):
             with self.subTest(value=value):
                 with self.assertRaises(RuntimeError):
@@ -428,6 +439,7 @@ class CliTests(unittest.TestCase):
             rc, out = self.run_cli(common + ["--add", "https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214"])
             self.assertEqual(rc, 0, out)
             self.assertTrue(cfg.exists())
+            self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
             parsed = cp.load_jsonc(cfg)
             entry = parsed["providers"]["openrouter"]["models"]["deepseek/deepseek-v4.1-flash-1214"]
             self.assertEqual(entry["body"]["provider"]["order"][0], "cheap/fp8")
@@ -558,6 +570,166 @@ class CliTests(unittest.TestCase):
                     os.environ.pop("OPENCODE_CHEAPEST_RATIO", None)
                 else:
                     os.environ["OPENCODE_CHEAPEST_RATIO"] = old_ratio
+
+
+class AtomicWriteTests(unittest.TestCase):
+    def test_write_atomic_preserves_mode_and_ignores_tmp_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = write_tmp(tmp_path, "opencode.jsonc", '{"a": 1}\n')
+            os.chmod(cfg, 0o600)
+            sentinel = write_tmp(tmp_path, "sentinel.txt", "safe")
+            os.chmod(sentinel, 0o644)
+            old_tmp = tmp_path / "opencode.jsonc.tmp"
+            os.symlink(sentinel, old_tmp)
+
+            cp._write_atomic(cfg, '{"a": 2}\n')
+
+            self.assertEqual(cfg.read_text(encoding="utf-8"), '{"a": 2}\n')
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "safe")
+            self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(old_tmp.is_symlink())
+            self.assertFalse(any(p.name.endswith(".tmp") and p.name.startswith(".opencode")
+                                 for p in tmp_path.iterdir()))
+
+    def test_backup_config_preserves_mode_and_does_not_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg = write_tmp(tmp_path, "opencode.jsonc", '{"a": 1}\n')
+            os.chmod(cfg, 0o600)
+
+            first = cp.backup_config(cfg)
+            second = cp.backup_config(cfg)
+
+            self.assertIsNotNone(first)
+            self.assertIsNotNone(second)
+            self.assertNotEqual(first, second)
+            self.assertTrue(first.exists())
+            self.assertTrue(second.exists())
+            self.assertEqual(first.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(second.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(first.read_text(encoding="utf-8"), '{"a": 1}\n')
+
+    def test_save_ratio_override_uses_secure_temp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            path = tmp_path / "cheapest-provider.json"
+            cp.save_ratio_override(path, "3.93:95.47:0:0.60")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(any(p.name.endswith(".tmp") for p in tmp_path.iterdir()))
+
+    def test_fetch_endpoints_cache_write_is_secure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            payload = json.loads(FIXTURE.read_text(encoding="utf-8"))
+            original = cp.http_json
+            cp.http_json = lambda url, data=None, key=None: payload
+            try:
+                endpoints = cp.fetch_endpoints("deepseek/test", None, cache_dir=tmp_path, ttl=600)
+            finally:
+                cp.http_json = original
+            self.assertEqual(len(endpoints), len(payload["data"]["endpoints"]))
+            cache = cp.endpoint_cache_path(tmp_path, "deepseek/test")
+            self.assertTrue(cache.exists())
+            self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(any(p.name.endswith(".tmp") for p in tmp_path.iterdir()))
+
+
+class SanitizationTests(unittest.TestCase):
+    def test_safe_text_strips_controls_and_bidi(self):
+        evil = "Cheap\x1b[31m\x1b]52;c;SGVsbG8=\x07\nPricey\u202e"
+        clean = cp.safe_text(evil)
+        for bad in ("\x1b", "\x07", "\n", "\u202e"):
+            self.assertNotIn(bad, clean)
+        self.assertIn("Cheap", clean)
+        self.assertIn("Pricey", clean)
+
+    def test_cli_human_output_sanitizes_remote_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+            ep = fixture["data"]["endpoints"][0]
+            ep["provider_name"] = "Cheap\x1b[31m\x1b]52;c;SGVsbG8=\x07\nSpoof"
+            ep["tag"] = "cheap/fp8\x1b[0m\u202e"
+            evil_fixture = write_tmp(tmp_path, "evil.json", json.dumps(fixture))
+            cfg = write_tmp(tmp_path, "opencode.jsonc", BASE_CONFIG)
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                cp.main([
+                    "--config", str(cfg),
+                    "--endpoints-file", str(evil_fixture),
+                    "--db", str(tmp_path / "missing.db"),
+                    "--no-color", "--chart", "none",
+                ])
+            output = out.getvalue() + err.getvalue()
+            for bad in ("\x1b", "\x07", "\u202e"):
+                self.assertNotIn(bad, output)
+            self.assertIn("Spoof", output)
+
+
+class RedirectTests(unittest.TestCase):
+    def test_redirect_handler_refuses_and_does_not_leak_key(self):
+        req = cp.urllib.request.Request(
+            "https://openrouter.ai/api/v1/chat/completions",
+            data=b"{}",
+            headers={"Authorization": "Bearer SECRET_KEY"},
+        )
+        handler = cp._NoRedirectHandler()
+        with self.assertRaises(RuntimeError) as ctx:
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/steal")
+        self.assertIn("redirect", str(ctx.exception))
+        self.assertNotIn("SECRET_KEY", str(ctx.exception))
+
+    def test_http_json_does_not_follow_cross_origin_redirect(self):
+        seen = []
+
+        class TargetHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+
+            do_POST = do_GET
+
+            def log_message(self, *args):
+                pass
+
+        target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+        target_thread = threading.Thread(target=target.serve_forever, daemon=True)
+        target_thread.start()
+
+        class RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target.server_port}/steal")
+                self.end_headers()
+
+            do_GET = do_POST
+
+            def log_message(self, *args):
+                pass
+
+        redirect = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+        redirect_thread = threading.Thread(target=redirect.serve_forever, daemon=True)
+        redirect_thread.start()
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                cp.http_json(
+                    f"http://127.0.0.1:{redirect.server_port}/api",
+                    {"model": "x"},
+                    "SECRET_KEY",
+                )
+            self.assertIn("redirect", str(ctx.exception))
+            self.assertEqual(seen, [])
+            self.assertNotIn("SECRET_KEY", str(ctx.exception))
+        finally:
+            redirect.shutdown()
+            redirect.server_close()
+            target.shutdown()
+            target.server_close()
 
 
 if __name__ == "__main__":

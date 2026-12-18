@@ -9,12 +9,52 @@
 set -u
 
 SELF="$0"
-PYTHON="${OPENCODE_CHEAPEST_PYTHON:-@PYTHON@}"
-CHECK="@CHECK@"
-CONFIG="@CONFIG@"
+PYTHON="${OPENCODE_CHEAPEST_PYTHON:-}"
+[ -n "$PYTHON" ] || PYTHON=@PYTHON@
+CHECK=@CHECK@
+CONFIG=@CONFIG@
 
 check() {
     "$PYTHON" "$CHECK" "$@"
+}
+
+config_fingerprint() {
+    "$PYTHON" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1" 2>/dev/null
+}
+
+restore_config_atomic() {
+    "$PYTHON" - "$1" "$2" <<'PY'
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+try:
+    mode = dst.stat().st_mode & 0o7777
+except OSError:
+    mode = 0o600
+data = src.read_bytes()
+fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fd = -1
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp_name, mode)
+    os.replace(tmp_name, dst)
+except BaseException:
+    if fd != -1:
+        os.close(fd)
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
+PY
 }
 
 # Resolve symlinks without relying on GNU `readlink -f` (missing on macOS).
@@ -59,15 +99,24 @@ if [ -z "${OPENCODE_SKIP_CHEAPEST_CHECK:-}" ]; then
 fi
 
 restore=""
+restore_expected=""
 cleanup() {
     if [ -n "$restore" ] && [ -f "$restore" ]; then
-        # Only undo our own edit; another window may have changed the file since.
-        if [ -n "${chosen:-}" ] && grep -qF "\"model\": \"$chosen\"" "$CONFIG"; then
-            cp -p "$restore" "$CONFIG"
+        # Only undo our own edit if the config still matches what we wrote.
+        if [ -n "${chosen:-}" ] && [ -n "$restore_expected" ]; then
+            current_hash="$(config_fingerprint "$CONFIG" || true)"
+            if [ -n "$current_hash" ] && [ "$current_hash" = "$restore_expected" ]; then
+                if ! restore_config_atomic "$restore" "$CONFIG"; then
+                    printf 'warning: could not restore %s\n' "$CONFIG" >&2
+                fi
+            else
+                printf 'warning: %s changed in another window; leaving it as is\n' "$CONFIG" >&2
+            fi
         fi
         rm -f "$restore"
     fi
     restore=""
+    restore_expected=""
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -148,12 +197,24 @@ if [ "$run_check" -eq 1 ] && [ -x "$CHECK" ]; then
         if [ -n "$chosen" ]; then
             restore="$(mktemp "${TMPDIR:-/tmp}/opencode-jsonc.XXXXXX")" || restore=""
             if [ -n "$restore" ]; then
-                cp -p "$CONFIG" "$restore"
-                if check --config "$CONFIG" --set-model "$chosen" >/dev/null; then
-                    # Let the shared server pick up the default before the TUI starts.
-                    "$REAL" reload >/dev/null 2>&1 || true
+                if ( umask 077; cat "$CONFIG" > "$restore" ) && chmod 600 "$restore" 2>/dev/null; then
+                    original_hash="$(config_fingerprint "$CONFIG" || true)"
+                    if check --config "$CONFIG" --set-model "$chosen" >/dev/null; then
+                        after_hash="$(config_fingerprint "$CONFIG" || true)"
+                        if [ -n "$original_hash" ] && [ "$after_hash" = "$original_hash" ]; then
+                            rm -f "$restore"
+                            restore=""
+                        else
+                            restore_expected="$after_hash"
+                        fi
+                        # Let the shared server pick up the default before the TUI starts.
+                        "$REAL" reload >/dev/null 2>&1 || true
+                    else
+                        cleanup
+                    fi
                 else
-                    cleanup
+                    rm -f "$restore"
+                    restore=""
                 fi
             fi
         fi
