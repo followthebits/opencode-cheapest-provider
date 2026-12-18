@@ -298,9 +298,19 @@ also understood.
   or stored.
 - Endpoint prices are cached unauthenticated in
   `~/.cache/opencode/cheapest/`.
-- Config edits are atomic (`tmp` + `os.replace`) and keep a timestamped
-  backup. The wrapper restores the config on exit after a per-session model
-  pick and will not clobber edits made by another window in the meantime.
+- Config edits use secure temporary files (`0600` before content is written)
+  and atomic `os.replace`, and keep a timestamped backup. New configs are
+  created with mode `0600`; keep existing configs at `0600` if they contain
+  provider keys or custom headers.
+- The wrapper's per-session config snapshot is kept at `0600`. On exit it
+  restores the config only if the file still matches the wrapper's own edit;
+  if another window changed the config, it leaves the file alone and prints a
+  warning. As with any shell trap, a hard kill (`SIGKILL`) or crash can leave
+  the per-session model selection in place.
+- Model URLs are restricted to `openrouter.ai` / `www.openrouter.ai` over
+  HTTPS (or bare `author/model` slugs); malformed slugs and path traversal are
+  rejected. OpenRouter API calls refuse HTTP redirects so the API key cannot
+  be forwarded to another host.
 
 ## Limitations
 
