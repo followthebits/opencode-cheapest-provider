@@ -50,7 +50,7 @@ TIER_PRIORITY = "priority"
 # OpenCode sends max_completion_tokens=256000 for this setup. Endpoints that
 # cannot produce that many tokens are removed by OpenRouter before routing.
 OPENCODE_MAX_OUTPUT = 256_000
-VERSION = "0.1.2"
+VERSION = "0.2.0"
 
 
 # --------------------------------------------------------------------------
@@ -863,6 +863,8 @@ def resolve_models(cfg: dict, wanted: list[str] | None, provider: str):
 # Token mix
 # --------------------------------------------------------------------------
 
+# Realistic coding-agent mix measured on DeepSeek V4.1 Flash traffic: most
+# tokens are cache reads, fresh input is small, output/reasoning is tiny.
 DEFAULT_RATIO = {"input": 0.0393, "cache_read": 0.9547, "cache_write": 0.0, "output": 0.0060}
 
 
@@ -928,10 +930,12 @@ def ratio_from_db(db_path: Path, provider: str, model_id: str | None = None) -> 
 
 
 def lookup_ratio(db_path: Path, provider: str, model_id: str) -> tuple[dict, int, str]:
-    """Exact model first, then other snapshots of the family, then the provider.
+    """Exact model first, then other snapshots of the same family.
 
-    The new snapshots inherit the family's real mix instead of a guess, so two
-    snapshots can be compared on the same workload.
+    Deliberately no provider-wide fallback: a mix from unrelated models (e.g.
+    chat models with big outputs) would distort the comparison and can even
+    flip which upstream endpoint is cheapest. Without model history the
+    caller uses the built-in realistic defaults or a saved override.
     """
     ratio, count = ratio_from_db(db_path, provider, model_id)
     if ratio:
@@ -946,9 +950,6 @@ def lookup_ratio(db_path: Path, provider: str, model_id: str) -> tuple[dict, int
         if ratio:
             return ratio, count, family + "* (family)"
 
-    ratio, count = ratio_from_db(db_path, provider, None)
-    if ratio:
-        return ratio, count, provider + " (all models)"
     return {}, 0, ""
 
 
@@ -971,6 +972,60 @@ def parse_ratio(value: str) -> dict:
         "cache_write": parts[2] / total,
         "output": parts[3] / total,
     }
+
+
+def ratio_config_path(config_path: Path | None = None) -> Path:
+    override = os.environ.get("OPENCODE_CHEAPEST_RATIO_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    base = config_path.expanduser().parent if config_path else Path(DEFAULT_CONFIG).parent
+    return base / "cheapest-provider.json"
+
+
+def _coerce_ratio(value) -> dict:
+    if isinstance(value, dict):
+        try:
+            ratio = {
+                key: float(value.get(key, 0.0))
+                for key in ("input", "cache_read", "cache_write", "output")
+            }
+        except (TypeError, ValueError):
+            raise argparse.ArgumentTypeError("ratio values must be numbers")
+        total = sum(ratio.values())
+        if total <= 0:
+            raise argparse.ArgumentTypeError("ratio must sum to a positive value")
+        return {key: v / total for key, v in ratio.items()}
+    if isinstance(value, list):
+        value = ":".join(str(v) for v in value)
+    return parse_ratio(str(value))
+
+
+def save_ratio_override(path: Path, value: str) -> dict:
+    try:
+        ratio = parse_ratio(value)
+    except (argparse.ArgumentTypeError, ValueError) as exc:
+        raise RuntimeError(f"invalid ratio {value!r}: {exc}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"ratio": value.strip()}, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return ratio
+
+
+def load_ratio_override(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"could not read saved ratio {path}: {exc}")
+    value = data.get("ratio") if isinstance(data, dict) else data
+    if value is None:
+        return {}
+    try:
+        return _coerce_ratio(value)
+    except (argparse.ArgumentTypeError, ValueError) as exc:
+        raise RuntimeError(f"invalid saved ratio in {path}: {exc}")
 
 
 # --------------------------------------------------------------------------
@@ -1679,6 +1734,7 @@ def main(argv=None) -> int:
             "  cheapest-provider.py --add https://openrouter.ai/<author>/<model>\n"
             "  cheapest-provider.py --list\n"
             "  cheapest-provider.py --chart all --top 10\n"
+            "  cheapest-provider.py --set-ratio 0.0393:0.9547:0.006\n"
             "  cheapest-provider.py --ratio 0.05:0.90:0.05\n"
             "  cheapest-provider.py --probe 3\n"
             "  cheapest-provider.py --emit-order\n"
@@ -1692,6 +1748,10 @@ def main(argv=None) -> int:
     ap.add_argument("--all", action="store_true", help="check every model in the config (default)")
     ap.add_argument("--ratio", type=parse_ratio,
                     help="IN:CACHE_READ:OUT or IN:CACHE_READ:CACHE_WRITE:OUT (fractions or percent)")
+    ap.add_argument("--set-ratio", metavar="MIX",
+                    help="save a persistent token-mix override for this machine (same format as --ratio)")
+    ap.add_argument("--clear-ratio", action="store_true",
+                    help="remove the saved token-mix override")
     ap.add_argument("--ratio-per-model", action="store_true",
                     help="read the token mix per model instead of one shared mix for the comparison")
     ap.add_argument("--no-db", action="store_true", help="do not read token history from opencode.db")
@@ -1745,6 +1805,20 @@ def main(argv=None) -> int:
 
     try:
         cfg_path = Path(args.config).expanduser()
+        if args.set_ratio is not None:
+            path = ratio_config_path(cfg_path)
+            save_ratio_override(path, args.set_ratio)
+            print(f"saved ratio override: {args.set_ratio.strip()} ({path})")
+            return 0
+        if args.clear_ratio:
+            path = ratio_config_path(cfg_path)
+            if path.exists():
+                path.unlink()
+                print(f"cleared ratio override ({path})")
+            else:
+                print(f"no saved ratio override ({path})")
+            return 0
+
         if not cfg_path.exists():
             if args.add:
                 cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1830,16 +1904,39 @@ def main(argv=None) -> int:
         shared_ratio: dict = {}
         shared_count = 0
         shared_source = ""
+        ratio_is_override = False
         if args.ratio:
             shared_ratio, shared_source = args.ratio, "cli --ratio"
-        elif not args.no_db:
-            for provider_id, model_id, _ in specs:
-                ratio, count, source = lookup_ratio(db_path, provider_id, model_id)
-                if ratio:
-                    shared_ratio, shared_count, shared_source = ratio, count, source
-                    break
+            ratio_is_override = True
+        else:
+            env_ratio = os.environ.get("OPENCODE_CHEAPEST_RATIO", "").strip()
+            if env_ratio:
+                try:
+                    shared_ratio = _coerce_ratio(env_ratio)
+                except (argparse.ArgumentTypeError, ValueError) as exc:
+                    raise RuntimeError(f"invalid OPENCODE_CHEAPEST_RATIO: {exc}")
+                shared_source = "env OPENCODE_CHEAPEST_RATIO"
+                ratio_is_override = True
+            else:
+                saved = load_ratio_override(ratio_config_path(cfg_path))
+                if saved:
+                    shared_ratio, shared_source = saved, "saved override"
+                    ratio_is_override = True
+                elif not args.no_db:
+                    for provider_id, model_id, _ in specs:
+                        ratio, count, source = lookup_ratio(db_path, provider_id, model_id)
+                        if ratio:
+                            shared_ratio, shared_count, shared_source = ratio, count, source
+                            break
         if not shared_ratio:
             shared_ratio, shared_source = dict(DEFAULT_RATIO), "fallback defaults"
+            print(
+                "warning: no token history for these models; using realistic defaults "
+                f"({fmt_pct(shared_ratio['input'])} input / {fmt_pct(shared_ratio['cache_read'])} cache / "
+                f"{fmt_pct(shared_ratio['output'])} output). Pin a mix with: "
+                "--set-ratio IN:CACHE_READ[:CACHE_WRITE]:OUT",
+                file=sys.stderr,
+            )
 
         required = [p.strip() for p in (args.require or "").split(",") if p.strip()]
         include_flex = not args.no_flex
@@ -1852,7 +1949,7 @@ def main(argv=None) -> int:
         for provider_id, model_id, options in specs:
             base_model, variant = split_variant(model_id)
             ratio, count, source = shared_ratio, shared_count, shared_source
-            if args.ratio_per_model and not args.no_db:
+            if args.ratio_per_model and not args.no_db and not ratio_is_override:
                 own, own_count, own_source = lookup_ratio(db_path, provider_id, model_id)
                 if own:
                     ratio, count, source = own, own_count, own_source
@@ -2073,6 +2170,15 @@ def main(argv=None) -> int:
                     if shared_count:
                         origin = descriptor(short) if short in {r["model_id"] for r in results} else short
                         short = f"{shared_count} msgs on {origin}"
+                    else:
+                        parts = [
+                            f"in {fmt_pct(shared_ratio['input'])}",
+                            f"cache {fmt_pct(shared_ratio['cache_read'])}",
+                        ]
+                        if shared_ratio["cache_write"] > 1e-9:
+                            parts.append(f"cache write {fmt_pct(shared_ratio['cache_write'])}")
+                        parts.append(f"out {fmt_pct(shared_ratio['output'])}")
+                        short = f"{shared_source} ({' / '.join(parts)})"
                     print(f"comparing {labels}  |  ratio: {short}  |  weighted $/M of the cheapest endpoint")
                     print()
                 else:

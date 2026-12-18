@@ -2,6 +2,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -308,7 +309,7 @@ class DbRatioTests(unittest.TestCase):
         db.commit()
         db.close()
 
-    def test_lookup_ratio_falls_back_to_family_then_provider(self):
+    def test_lookup_ratio_exact_then_family_never_all_models(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "opencode.db"
             self.make_db(db)
@@ -323,8 +324,9 @@ class DbRatioTests(unittest.TestCase):
             self.assertAlmostEqual(ratio["cache_read"], 1000 / 1160)
 
             ratio, count, source = cp.lookup_ratio(db, "openrouter", "unknown/model")
-            self.assertEqual(count, 2)
-            self.assertIn("all models", source)
+            self.assertEqual(ratio, {})
+            self.assertEqual(count, 0)
+            self.assertEqual(source, "")
 
     def test_db_path_with_spaces(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -340,9 +342,12 @@ class DbRatioTests(unittest.TestCase):
 class CliTests(unittest.TestCase):
     def run_cli(self, args):
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = cp.main(args)
-        return rc, out.getvalue()
+        self.last_stdout = out.getvalue()
+        self.last_stderr = err.getvalue()
+        return rc, self.last_stdout + self.last_stderr
 
     def test_add_remove_and_list_refs_on_fresh_config(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -385,7 +390,10 @@ class CliTests(unittest.TestCase):
                     "--update-config", "--json"]
             rc, out = self.run_cli(args)
             self.assertEqual(rc, 0, out[:500])
-            payload = json.loads(out)
+            self.assertIn("no token history for these models", self.last_stderr)
+            payload = json.loads(self.last_stdout)
+            self.assertAlmostEqual(payload["ratio"]["input"], 0.0393, places=4)
+            self.assertEqual(payload["ratio_source"]["model"], "fallback defaults")
             self.assertEqual(payload["comparison"]["models"][0]["cheapest"], "cheap/fp8")
             self.assertEqual(len(payload["models"]), 2)
             parsed = cp.load_jsonc(cfg)
@@ -424,6 +432,64 @@ class CliTests(unittest.TestCase):
                                     "--db", str(tmp_path / "missing.db"), "--no-color"])
             self.assertEqual(cfg.read_text(encoding="utf-8"), before)
             self.assertNotEqual(rc, 0)
+
+    def test_saved_ratio_override_env_precedence_and_clear(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ratio_file = tmp_path / "cheapest-provider.json"
+            cfg = write_tmp(tmp_path, "opencode.jsonc", BASE_CONFIG)
+            args = ["--config", str(cfg), "--endpoints-file", str(FIXTURE),
+                    "--db", str(tmp_path / "missing.db"), "--no-color", "--json"]
+            old_file = os.environ.get("OPENCODE_CHEAPEST_RATIO_FILE")
+            old_ratio = os.environ.get("OPENCODE_CHEAPEST_RATIO")
+            os.environ["OPENCODE_CHEAPEST_RATIO_FILE"] = str(ratio_file)
+            os.environ.pop("OPENCODE_CHEAPEST_RATIO", None)
+            try:
+                rc, out = self.run_cli(["--set-ratio", "3.93:95.47:0:0.60"])
+                self.assertEqual(rc, 0, out)
+                self.assertTrue(ratio_file.exists())
+                saved = cp.load_ratio_override(ratio_file)
+                self.assertAlmostEqual(saved["input"], 0.0393, places=4)
+                self.assertAlmostEqual(saved["cache_read"], 0.9547, places=4)
+                self.assertAlmostEqual(saved["output"], 0.0060, places=4)
+
+                rc, out = self.run_cli(args)
+                self.assertEqual(rc, 0, out[:500])
+                payload = json.loads(self.last_stdout)
+                self.assertEqual(payload["ratio_source"]["model"], "saved override")
+                self.assertAlmostEqual(payload["ratio"]["cache_read"], 0.9547, places=4)
+                self.assertNotIn("no token history", self.last_stderr)
+
+                # env overrides the saved file
+                os.environ["OPENCODE_CHEAPEST_RATIO"] = "0.5:0.5:0.0"
+                rc, out = self.run_cli(args)
+                payload = json.loads(self.last_stdout)
+                self.assertEqual(payload["ratio_source"]["model"], "env OPENCODE_CHEAPEST_RATIO")
+                self.assertAlmostEqual(payload["ratio"]["input"], 0.5)
+                del os.environ["OPENCODE_CHEAPEST_RATIO"]
+
+                # --ratio overrides everything
+                rc, out = self.run_cli(args + ["--ratio", "0.1:0.8:0.1"])
+                payload = json.loads(self.last_stdout)
+                self.assertEqual(payload["ratio_source"]["model"], "cli --ratio")
+                self.assertAlmostEqual(payload["ratio"]["input"], 0.1)
+
+                rc, out = self.run_cli(["--clear-ratio"])
+                self.assertEqual(rc, 0, out)
+                self.assertFalse(ratio_file.exists())
+
+                rc, out = self.run_cli(["--set-ratio", "not:a:ratio"])
+                self.assertEqual(rc, 2)
+                self.assertIn("invalid ratio", out)
+            finally:
+                if old_file is None:
+                    os.environ.pop("OPENCODE_CHEAPEST_RATIO_FILE", None)
+                else:
+                    os.environ["OPENCODE_CHEAPEST_RATIO_FILE"] = old_file
+                if old_ratio is None:
+                    os.environ.pop("OPENCODE_CHEAPEST_RATIO", None)
+                else:
+                    os.environ["OPENCODE_CHEAPEST_RATIO"] = old_ratio
 
 
 if __name__ == "__main__":

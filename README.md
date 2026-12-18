@@ -183,8 +183,10 @@ cheapest-provider --set-model openrouter/deepseek/deepseek-v4.1-flash-1214
 cheapest-provider --emit-order          # print the order array without editing
 cheapest-provider --json                # machine-readable output
 cheapest-provider --probe 3             # send tiny requests; report provider actually used
-cheapest-provider --ratio 0.05:0.90:0.05   # override token mix: IN:CACHE_READ:OUT
-cheapest-provider --ratio-per-model     # use each model's own history
+cheapest-provider --ratio 0.0393:0.9547:0.0060   # one-off token mix override
+cheapest-provider --set-ratio 0.0393:0.9547:0.0060  # save override for this machine
+cheapest-provider --clear-ratio         # remove the saved override
+cheapest-provider --ratio-per-model     # use each model's own history (when no override)
 cheapest-provider --offline             # cached endpoint data only
 cheapest-provider --list-refs           # provider/model<TAB>short-label (menu helper)
 cheapest-provider --version
@@ -215,9 +217,12 @@ and each model's order matches its weighted cheapest.
 3. Computes the token mix from assistant messages in
    `~/.local/share/opencode/opencode.db` (opened read-only). A model with no
    history inherits the mix of its family (e.g. a new snapshot reuses the
-   previous snapshot's mix) and, last, all provider messages. By default one
-   shared mix is used for the whole comparison so models are compared on the
-   same workload; `--ratio-per-model` overrides this.
+   previous snapshot's mix). There is deliberately **no provider-wide
+   fallback** to unrelated models: if there is no exact or family history the
+   built-in realistic defaults are used (3.93% input / 95.47% cache read /
+   0.60% output) and a warning is printed. By default one shared mix is used
+   for the whole comparison so models are compared on the same workload;
+   `--ratio-per-model` uses each model's own history when no override is set.
 4. Filters endpoints: status ok, service tier (default + flex, optionally
    priority), quantization, 1-day uptime, minimum context, required parameters
    and `max_completion_tokens` (OpenCode's 256k output request by default).
@@ -227,6 +232,26 @@ and each model's order matches its weighted cheapest.
    matches.
 7. With `--update-config`, rewrites each model's `provider.order` array to the
    cheapest (stable, uptime-preferring) endpoints. Comments are preserved.
+
+### Pinning the token mix
+
+Different machines can have very different local histories, which changes the
+weighted costs and sometimes which endpoint is cheapest. To compare on the
+same workload everywhere, save an override once per machine:
+
+```bash
+cheapest-provider --set-ratio 0.0393:0.9547:0:0.0060   # 3.93% input, 95.47% cache read, 0.60% output
+```
+
+Values are fractions or percentages, in the form
+`IN:CACHE_READ:OUT` or `IN:CACHE_READ:CACHE_WRITE:OUT`. The override is stored
+in `cheapest-provider.json` next to `opencode.jsonc` and is picked up
+automatically by the checker, the `opencode` wrapper and the menu.
+
+Precedence: `--ratio` (one run) → `OPENCODE_CHEAPEST_RATIO` env →
+saved override → exact model history → family history → built-in realistic
+defaults (with a warning). `OPENCODE_CHEAPEST_RATIO_FILE` points the override
+at a different file; `--clear-ratio` removes it.
 
 ### Configuration shape
 
