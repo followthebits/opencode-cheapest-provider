@@ -153,5 +153,25 @@ say "  cheapest-provider --add <openrouter-url>   # add a model and compare"
 say "  cheapest-provider --remove <url-or-slug>   # remove a model and compare"
 say "  cheapest-provider --list                   # configured models + cheapest price"
 say "  cheapest-provider --probe 2                # verify actual routing"
+RC_NAME=""
+case "$SHELL_NAME" in
+    zsh) RC_NAME=".zshrc" ;;
+    bash)
+        if [ -f "$HOME/.bashrc" ]; then
+            RC_NAME=".bashrc"
+        elif [ -f "$HOME/.bash_profile" ]; then
+            RC_NAME=".bash_profile"
+        fi
+        ;;
+esac
+if [ -z "$RC_NAME" ]; then
+    for candidate in .zshrc .bashrc .bash_profile .profile; do
+        if [ -f "$HOME/$candidate" ] && grep -qF "# >>> cheapest-provider wrapper >>>" "$HOME/$candidate" 2>/dev/null; then
+            RC_NAME="$candidate"
+            break
+        fi
+    done
+fi
+[ -n "$RC_NAME" ] || RC_NAME=".profile"
 say ""
-say "Open a new terminal (or run 'source ~/.bashrc') so the wrapper is first in PATH."
+say "Open a new terminal (or run 'source ~/$RC_NAME') so the wrapper is first in PATH."

@@ -87,8 +87,8 @@ If `opencode.jsonc` does not exist yet, a minimal one is created. An existing
 config is only changed when you explicitly add, remove or update a model;
 those edits keep a timestamped `opencode.jsonc.bak.*` copy next to the file.
 
-Open a new terminal (or `source ~/.bashrc`) so `~/.local/bin` is first in
-`PATH`, then run:
+Open a new terminal (or reload your shell rc: `source ~/.zshrc` on zsh,
+`source ~/.bashrc` on bash) so `~/.local/bin` is first in `PATH`, then run:
 
 ```bash
 opencode

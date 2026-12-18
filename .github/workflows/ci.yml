@@ -28,6 +28,12 @@ jobs:
         run: |
           python3 cheapest-provider.py --version
           python3 cheapest-provider.py --help >/dev/null
+      - name: Installer prints the bash rc hint
+        run: |
+          set -euo pipefail
+          SANDBOX="$(mktemp -d)"
+          OUT="$(HOME="$SANDBOX" SHELL=/bin/bash ./install.sh)"
+          printf '%s\n' "$OUT" | grep -qF "source ~/.bashrc"
 
   macos:
     runs-on: macos-latest
@@ -49,7 +55,8 @@ jobs:
         run: |
           set -euo pipefail
           SANDBOX="$(mktemp -d)"
-          HOME="$SANDBOX" ./install.sh
+          OUT="$(HOME="$SANDBOX" SHELL=/bin/zsh ./install.sh)"
+          printf '%s\n' "$OUT" | grep -qF "source ~/.zshrc"
           test -x "$SANDBOX/.local/bin/opencode"
           test -x "$SANDBOX/.local/bin/cheapest-provider"
           test -x "$SANDBOX/.config/opencode/bin/cheapest-provider.py"

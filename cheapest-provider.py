@@ -50,7 +50,7 @@ TIER_PRIORITY = "priority"
 # OpenCode sends max_completion_tokens=256000 for this setup. Endpoints that
 # cannot produce that many tokens are removed by OpenRouter before routing.
 OPENCODE_MAX_OUTPUT = 256_000
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 
 # --------------------------------------------------------------------------
