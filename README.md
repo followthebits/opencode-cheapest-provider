@@ -151,13 +151,15 @@ cheapest-provider.py --remove https://openrouter.ai/deepseek/deepseek-v4.1-flash
 cheapest-provider.py --list        # configured models with cheapest endpoint and price
 ```
 
-- The slug is extracted from any `openrouter.ai` URL or accepted bare.
+- The slug is extracted from any `openrouter.ai` URL (with or without
+  `https://`) or accepted bare as `author/model`.
 - The model is validated against OpenRouter before anything is written; an
   unknown model leaves the config untouched.
 - Adding fills the model entry with a display name, `limit` (context/output
   from the API) and a fresh cheapest `order`, then runs the comparison.
-- Removing refuses to delete the last configured model or one referenced by
-  the top-level `"model"` default.
+- Removing accepts a number (in the menu), URL or slug. It refuses only when
+  the top-level `"model"` default points at that model; removing the last
+  model is allowed and leaves the menu offering `[a] add model`.
 
 ### Checker CLI
 

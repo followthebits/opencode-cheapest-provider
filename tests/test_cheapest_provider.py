@@ -197,6 +197,9 @@ class UrlTests(unittest.TestCase):
             "https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214/",
             "https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214/providers?sort=price#top",
             "https://www.openrouter.ai/models/deepseek/deepseek-v4.1-flash-1214",
+            "openrouter.ai/deepseek/deepseek-v4.1-flash-1214",
+            "www.openrouter.ai/deepseek/deepseek-v4.1-flash-1214/providers",
+            "openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1214/endpoints",
             "https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1214/endpoints",
             "deepseek/deepseek-v4.1-flash-1214",
             "  deepseek/deepseek-v4.1-flash-1214?x=1  ",
@@ -208,6 +211,7 @@ class UrlTests(unittest.TestCase):
         for value in (
             "",
             "https://example.com/deepseek/deepseek-v4.1-flash-1214",
+            "example.com/deepseek/deepseek-v4.1-flash-1214",
             "https://openrouter.ai/only-one-segment",
             "https://openrouter.ai/",
         ):
@@ -378,7 +382,7 @@ class CliTests(unittest.TestCase):
             for model in parsed["providers"]["openrouter"]["models"].values():
                 self.assertEqual(model["body"]["provider"]["order"][0], "cheap/fp8")
 
-    def test_refuses_removing_last_model_and_default(self):
+    def test_refuses_removing_default_and_allows_removing_last_model(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = write_tmp(tmp_path, "opencode.jsonc", BASE_CONFIG)
@@ -395,8 +399,9 @@ class CliTests(unittest.TestCase):
             rc, out = self.run_cli(common + ["--remove", "deepseek/deepseek-v4.1-flash-1017"])
             self.assertEqual(rc, 0, out)
             rc, out = self.run_cli(common + ["--remove", "deepseek/deepseek-v4.1-flash-1214"])
-            self.assertEqual(rc, 2)
-            self.assertIn("last configured model", out)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("no models configured", out)
+            self.assertEqual(cp.load_jsonc(cfg)["providers"]["openrouter"]["models"], {})
 
     def test_unknown_model_does_not_touch_config(self):
         with tempfile.TemporaryDirectory() as tmp:

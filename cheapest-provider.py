@@ -50,7 +50,7 @@ TIER_PRIORITY = "priority"
 # OpenCode sends max_completion_tokens=256000 for this setup. Endpoints that
 # cannot produce that many tokens are removed by OpenRouter before routing.
 OPENCODE_MAX_OUTPUT = 256_000
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 
 # --------------------------------------------------------------------------
@@ -535,8 +535,14 @@ def parse_model_slug(value: str, provider: str = "openrouter") -> str:
     raw = value.strip()
     if not raw:
         raise RuntimeError("empty model URL/slug")
+    parsed = None
+    first_seg = raw.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].lower()
     if "://" in raw:
         parsed = urlparse(raw)
+    elif "." in first_seg:
+        # scheme-less URL such as openrouter.ai/<author>/<model>
+        parsed = urlparse("https://" + raw)
+    if parsed is not None:
         host = (parsed.netloc or "").lower()
         if "openrouter.ai" not in host and "openrouter" not in host:
             raise RuntimeError(f"expected an openrouter.ai URL, got: {value}")
@@ -1767,8 +1773,6 @@ def main(argv=None) -> int:
             if args.remove:
                 if slug not in configured:
                     raise RuntimeError(f"model {slug!r} is not configured under {args.provider!r}")
-                if len(configured) <= 1:
-                    raise RuntimeError(f"refusing to remove the last configured model ({slug})")
                 default = cfg.get("model")
                 if isinstance(default, str) and (
                     default == f"{args.provider}/{slug}" or default.endswith("/" + slug)
@@ -1781,6 +1785,10 @@ def main(argv=None) -> int:
                 remove_endpoint_cache(cache_dir, slug)
                 print(f"removed model: {args.provider}/{slug}")
                 cfg = load_jsonc(cfg_path)
+                remaining = ((provider_table(cfg).get(args.provider) or {}).get("models") or {})
+                if not remaining:
+                    print("no models configured; add one with --add <openrouter-url> or press [a] in the opencode menu")
+                    return 0
             else:
                 try:
                     probe_endpoints = fetch_endpoints(
