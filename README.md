@@ -215,7 +215,11 @@ and each model's order matches its weighted cheapest.
 2. Fetches `https://openrouter.ai/api/v1/models/<slug>/endpoints` (cached 10
    minutes in `~/.cache/opencode/cheapest/`).
 3. Computes the token mix from assistant messages in
-   `~/.local/share/opencode/opencode.db` (opened read-only). A model with no
+   `~/.local/share/opencode/opencode.db` (opened read-only). Both OpenCode
+   storage schemas are read: the legacy `message` table (`data.role`,
+   `data.providerID`, `data.modelID`) and the V2 `session_message` table
+   (`type='assistant'`, `data.model.providerID`, `data.model.id`), whichever
+   exist; token counts are summed across both. A model with no
    history inherits the mix of its family (e.g. a new snapshot reuses the
    previous snapshot's mix). There is deliberately **no provider-wide
    fallback** to unrelated models: if there is no exact or family history the
@@ -288,7 +292,7 @@ also understood.
 - No telemetry, no analytics, no third-party requests other than
   `openrouter.ai/api/v1`.
 - `opencode.db` is opened read-only (`mode=ro`); only token counts and model
-  IDs of assistant messages are read.
+  IDs of assistant messages are read (from `message` and/or `session_message`).
 - The OpenRouter API key from `~/.local/share/opencode/auth.json` is read only
   when you pass `--probe`, kept in memory for that request, and never printed
   or stored.

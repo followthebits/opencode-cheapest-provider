@@ -328,6 +328,74 @@ class DbRatioTests(unittest.TestCase):
             self.assertEqual(count, 0)
             self.assertEqual(source, "")
 
+    def make_v2_db(self, path: Path):
+        db = sqlite3.connect(path)
+        db.execute(
+            "create table session_message (id text primary key, session_id text, type text, "
+            "seq integer, time_created integer, time_updated integer, data text)"
+        )
+        rows = [
+            ("m1", "s1", "assistant", 1, {
+                "model": {"providerID": "openrouter", "id": "deepseek/deepseek-v4.1-flash-1017"},
+                "tokens": {"input": 100, "output": 20, "reasoning": 5,
+                           "cache": {"read": 2000, "write": 0}},
+            }),
+            ("m2", "s1", "user", 2, {"text": "hello"}),
+            ("m3", "s1", "assistant", 3, {
+                "model": {"providerID": "openrouter", "id": "deepseek/deepseek-v4.1-flash-1214"},
+                "tokens": {"input": 50, "output": 10, "reasoning": 0,
+                           "cache": {"read": 1000, "write": 0}},
+            }),
+            ("m4", "s1", "assistant", 4, {
+                "model": {"providerID": "minimax", "id": "MiniMax-M3"},
+                "tokens": {"input": 1, "output": 1, "reasoning": 0,
+                           "cache": {"read": 0, "write": 0}},
+            }),
+        ]
+        for row_id, session, kind, seq, data in rows:
+            db.execute(
+                "insert into session_message values (?,?,?,?,?,?,?)",
+                (row_id, session, kind, seq, 0, 0, json.dumps(data)),
+            )
+        db.commit()
+        db.close()
+
+    def test_v2_session_message_table_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "opencode.db"
+            self.make_v2_db(db)
+            ratio, count = cp.ratio_from_db(db, "openrouter", "deepseek/deepseek-v4.1-flash-1214")
+            self.assertEqual(count, 1)
+            self.assertAlmostEqual(ratio["cache_read"], 1000 / 1060)
+            self.assertAlmostEqual(ratio["input"], 50 / 1060)
+            ratio, count = cp.ratio_from_db(db, "openrouter", "deepseek/deepseek-v4.1-flash-1017")
+            self.assertEqual(count, 1)
+            self.assertAlmostEqual(ratio["cache_read"], 2000 / 2125)
+
+    def test_both_message_and_session_message_are_summed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "opencode.db"
+            self.make_db(db)
+            self.make_v2_db(db)
+            ratio, count = cp.ratio_from_db(db, "openrouter", "deepseek/deepseek-v4.1-flash-1017")
+            self.assertEqual(count, 2)
+            # legacy: in 100, out 50 + reasoning 10, cache 1000
+            # v2:     in 100, out 20 + reasoning 5,  cache 2000
+            self.assertAlmostEqual(ratio["cache_read"], 3000 / 3285)
+            self.assertAlmostEqual(ratio["input"], 200 / 3285)
+            self.assertAlmostEqual(ratio["output"], 85 / 3285)
+            # family lookup for a new snapshot sums both snapshots and both stores
+            ratio, count, source = cp.lookup_ratio(db, "openrouter", "deepseek/deepseek-v4.1-flash-9999")
+            self.assertEqual(count, 3)
+            self.assertIn("family", source)
+
+    def test_db_without_known_tables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "opencode.db"
+            sqlite3.connect(db).close()
+            ratio, count = cp.ratio_from_db(db, "openrouter", "deepseek/deepseek-v4.1-flash-1017")
+            self.assertEqual((ratio, count), ({}, 0))
+
     def test_db_path_with_spaces(self):
         with tempfile.TemporaryDirectory() as tmp:
             spaced = Path(tmp) / "dir with spaces"

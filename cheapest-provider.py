@@ -50,7 +50,7 @@ TIER_PRIORITY = "priority"
 # OpenCode sends max_completion_tokens=256000 for this setup. Endpoints that
 # cannot produce that many tokens are removed by OpenRouter before routing.
 OPENCODE_MAX_OUTPUT = 256_000
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 
 
 # --------------------------------------------------------------------------
@@ -868,30 +868,63 @@ def resolve_models(cfg: dict, wanted: list[str] | None, provider: str):
 DEFAULT_RATIO = {"input": 0.0393, "cache_read": 0.9547, "cache_write": 0.0, "output": 0.0060}
 
 
+# OpenCode keeps assistant messages in two places, depending on version/storage:
+#   * legacy `message` table:   data.role='assistant', data.providerID, data.modelID
+#   * V2 `session_message`:     type='assistant', data.model.providerID, data.model.id
+# Both store token counts under data.tokens.*. The helper below reads whichever
+# tables exist and exposes one normalized (provider, model, tokens) shape.
+_DB_MESSAGE_PART = """
+    select json_extract(data, '$.providerID')           as provider,
+           json_extract(data, '$.modelID')              as model,
+           json_extract(data, '$.tokens.input')         as input,
+           json_extract(data, '$.tokens.output')        as output,
+           json_extract(data, '$.tokens.reasoning')     as reasoning,
+           json_extract(data, '$.tokens.cache.read')    as cr,
+           json_extract(data, '$.tokens.cache.write')   as cw
+    from message
+    where json_extract(data, '$.role') = 'assistant'
+"""
+_DB_SESSION_MESSAGE_PART = """
+    select json_extract(data, '$.model.providerID')     as provider,
+           json_extract(data, '$.model.id')             as model,
+           json_extract(data, '$.tokens.input')         as input,
+           json_extract(data, '$.tokens.output')        as output,
+           json_extract(data, '$.tokens.reasoning')     as reasoning,
+           json_extract(data, '$.tokens.cache.read')    as cr,
+           json_extract(data, '$.tokens.cache.write')   as cw
+    from session_message
+    where type = 'assistant'
+"""
+
+
 def _db_mix(db_path: Path, provider: str, extra_where: str = "", params: tuple = ()) -> tuple[dict, int]:
     """Aggregate the token mix of matching assistant messages (read-only)."""
     if not db_path.exists():
         return {}, 0
-    sql = f"""
-        select count(*),
-               coalesce(sum(input), 0), coalesce(sum(output), 0),
-               coalesce(sum(reasoning), 0), coalesce(sum(cr), 0),
-               coalesce(sum(cw), 0)
-        from (
-          select json_extract(data, '$.tokens.input')          as input,
-                 json_extract(data, '$.tokens.output')         as output,
-                 json_extract(data, '$.tokens.reasoning')      as reasoning,
-                 json_extract(data, '$.tokens.cache.read')     as cr,
-                 json_extract(data, '$.tokens.cache.write')    as cw
-          from message
-          where json_extract(data, '$.role') = 'assistant'
-            and json_extract(data, '$.providerID') = ?
-            {extra_where}
-        )
-    """
     try:
         db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=10)
         try:
+            tables = {
+                row[0]
+                for row in db.execute("select name from sqlite_master where type='table'")
+            }
+            parts = []
+            if "message" in tables:
+                parts.append(_DB_MESSAGE_PART)
+            if "session_message" in tables:
+                parts.append(_DB_SESSION_MESSAGE_PART)
+            if not parts:
+                return {}, 0
+            sql = f"""
+                select count(*),
+                       coalesce(sum(input), 0), coalesce(sum(output), 0),
+                       coalesce(sum(reasoning), 0), coalesce(sum(cr), 0),
+                       coalesce(sum(cw), 0)
+                from (
+                    {" union all ".join(parts)}
+                )
+                where provider = ? {extra_where}
+            """
             count, inp, out, reasoning, cache_read, cache_write = db.execute(
                 sql, (provider, *params)
             ).fetchone()
@@ -924,7 +957,7 @@ def ratio_from_db(db_path: Path, provider: str, model_id: str | None = None) -> 
     return _db_mix(
         db_path,
         provider,
-        "and (json_extract(data, '$.modelID') = ? or json_extract(data, '$.modelID') = ?)",
+        "and (model = ? or model = ?)",
         (base, model_id),
     )
 
@@ -945,7 +978,7 @@ def lookup_ratio(db_path: Path, provider: str, model_id: str) -> tuple[dict, int
     family = re.sub(r"-\d{3,4}$", "", base)
     if family != base:
         ratio, count = _db_mix(
-            db_path, provider, "and json_extract(data, '$.modelID') like ?", (family + "%",)
+            db_path, provider, "and model like ?", (family + "%",)
         )
         if ratio:
             return ratio, count, family + "* (family)"
