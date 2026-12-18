@@ -1,5 +1,6 @@
 import os
 import pty
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -246,7 +247,9 @@ class InstallerQuotingTests(unittest.TestCase):
             self.assertIn("cheapest-provider", version.stdout)
 
             env["OPENCODE_SKIP_CHEAPEST_CHECK"] = "1"
-            env["OPENCODE_REAL_BIN"] = "/bin/true"
+            true_bin = shutil.which("true")
+            self.assertIsNotNone(true_bin)
+            env["OPENCODE_REAL_BIN"] = true_bin
             run = subprocess.run(
                 [str(wrapper)],
                 cwd=str(root),
