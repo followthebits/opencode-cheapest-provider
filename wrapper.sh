@@ -5,17 +5,33 @@
 # The pick is never persisted: the config file is restored when OpenCode exits.
 # Bypass with: OPENCODE_SKIP_CHEAPEST_CHECK=1 opencode
 #
-# Installed by install.sh, which substitutes @CHECK@ and @CONFIG@.
+# Installed by install.sh with the interpreter and paths filled in.
 set -u
 
 SELF="$0"
+PYTHON="${OPENCODE_CHEAPEST_PYTHON:-@PYTHON@}"
 CHECK="@CHECK@"
 CONFIG="@CONFIG@"
 
+check() {
+    "$PYTHON" "$CHECK" "$@"
+}
+
+# Resolve symlinks without relying on GNU `readlink -f` (missing on macOS).
+resolve_path() {
+    "$PYTHON" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null \
+        || python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null \
+        || (cd -P "$(dirname "$1")" 2>/dev/null && printf '%s/%s\n' "$(pwd -P)" "$(basename "$1")") \
+        || printf '%s\n' "$1"
+}
+
+SELF_REAL="$(resolve_path "$SELF")"
 REAL="${OPENCODE_REAL_BIN:-}"
 if [ -z "$REAL" ] || [ ! -x "$REAL" ]; then
-    for candidate in "$HOME/.opencode/bin/opencode" /usr/local/bin/opencode /usr/bin/opencode; do
-        if [ -x "$candidate" ]; then
+    REAL=""
+    for candidate in "$HOME/.opencode/bin/opencode" /opt/homebrew/bin/opencode \
+                     /usr/local/bin/opencode /usr/bin/opencode; do
+        if [ -x "$candidate" ] && [ "$(resolve_path "$candidate")" != "$SELF_REAL" ]; then
             REAL="$candidate"
             break
         fi
@@ -23,12 +39,8 @@ if [ -z "$REAL" ] || [ ! -x "$REAL" ]; then
 fi
 if [ -z "${REAL:-}" ]; then
     found="$(command -v opencode || true)"
-    if [ -n "$found" ]; then
-        found_real="$(readlink -f "$found" 2>/dev/null || printf '%s' "$found")"
-        self_real="$(readlink -f "$SELF" 2>/dev/null || printf '%s' "$SELF")"
-        if [ "$found_real" != "$self_real" ]; then
-            REAL="$found"
-        fi
+    if [ -n "$found" ] && [ "$(resolve_path "$found")" != "$SELF_REAL" ]; then
+        REAL="$found"
     fi
 fi
 if [ -z "${REAL:-}" ] || [ ! -x "$REAL" ]; then
@@ -62,8 +74,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 if [ "$run_check" -eq 1 ] && [ -x "$CHECK" ]; then
-    if [ -n "$("$CHECK" --config "$CONFIG" --list-refs 2>/dev/null | head -n 1)" ]; then
-        "$CHECK" --config "$CONFIG" --update-config --top 5 || true
+    if [ -n "$(check --config "$CONFIG" --list-refs 2>/dev/null | head -n 1)" ]; then
+        check --config "$CONFIG" --update-config --top 5 || true
     else
         printf '\nno models configured yet: add one from OpenRouter with [a].\n'
     fi
@@ -79,7 +91,7 @@ if [ "$run_check" -eq 1 ] && [ -x "$CHECK" ]; then
                 [ -n "$ref" ] || continue
                 refs+=("$ref")
                 descs+=("$desc")
-            done < <("$CHECK" --config "$CONFIG" --list-refs 2>/dev/null)
+            done < <(check --config "$CONFIG" --list-refs 2>/dev/null)
             count=${#refs[@]}
             options=""
             i=0
@@ -97,13 +109,13 @@ if [ "$run_check" -eq 1 ] && [ -x "$CHECK" ]; then
             fi
             case "$answer" in
                 c|C)
-                    "$CHECK" --config "$CONFIG" --top 12 --chart all || true
+                    check --config "$CONFIG" --top 12 --chart all || true
                     continue
                     ;;
                 a|A)
                     printf 'OpenRouter model URL or author/model: '
                     if IFS= read -r url && [ -n "$url" ]; then
-                        "$CHECK" --config "$CONFIG" --add "$url" --top 5 || true
+                        check --config "$CONFIG" --add "$url" --top 5 || true
                     fi
                     continue
                     ;;
@@ -116,7 +128,7 @@ if [ "$run_check" -eq 1 ] && [ -x "$CHECK" ]; then
                         victim="${refs[$((victim - 1))]#*/}"
                     fi
                     if [ -n "$victim" ]; then
-                        "$CHECK" --config "$CONFIG" --remove "$victim" --top 5 || true
+                        check --config "$CONFIG" --remove "$victim" --top 5 || true
                     fi
                     continue
                     ;;
@@ -137,7 +149,7 @@ if [ "$run_check" -eq 1 ] && [ -x "$CHECK" ]; then
             restore="$(mktemp "${TMPDIR:-/tmp}/opencode-jsonc.XXXXXX")" || restore=""
             if [ -n "$restore" ]; then
                 cp -p "$CONFIG" "$restore"
-                if "$CHECK" --config "$CONFIG" --set-model "$chosen" >/dev/null; then
+                if check --config "$CONFIG" --set-model "$chosen" >/dev/null; then
                     # Let the shared server pick up the default before the TUI starts.
                     "$REAL" reload >/dev/null 2>&1 || true
                 else

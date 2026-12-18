@@ -28,3 +28,45 @@ jobs:
         run: |
           python3 cheapest-provider.py --version
           python3 cheapest-provider.py --help >/dev/null
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Syntax check with macOS system bash
+        run: |
+          /bin/bash --version | head -n 1
+          /bin/bash -n install.sh
+          /bin/bash -n uninstall.sh
+          /bin/bash -n wrapper.sh
+          /bin/bash -n verify.sh
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Installer and uninstaller smoke test
+        run: |
+          set -euo pipefail
+          SANDBOX="$(mktemp -d)"
+          HOME="$SANDBOX" ./install.sh
+          test -x "$SANDBOX/.local/bin/opencode"
+          test -x "$SANDBOX/.local/bin/cheapest-provider"
+          test -x "$SANDBOX/.config/opencode/bin/cheapest-provider.py"
+          test -x "$SANDBOX/.config/opencode/bin/verify-cheapest-provider.sh"
+          grep -q "cheapest-provider wrapper" "$SANDBOX/.local/bin/opencode"
+          ! grep -q "@CHECK@" "$SANDBOX/.local/bin/opencode"
+          ! grep -q "@CONFIG@" "$SANDBOX/.local/bin/opencode"
+          ! grep -q "@PYTHON@" "$SANDBOX/.local/bin/opencode"
+          "$SANDBOX/.local/bin/cheapest-provider" --version | grep -q "cheapest-provider"
+          HOME="$SANDBOX" "$SANDBOX/.config/opencode/bin/verify-cheapest-provider.sh"
+          # wrapper must find a fake opencode via OPENCODE_REAL_BIN and add a model menu entry
+          printf '#!/usr/bin/env bash\nexit 0\n' > "$SANDBOX/fake-opencode"
+          chmod +x "$SANDBOX/fake-opencode"
+          HOME="$SANDBOX" OPENCODE_REAL_BIN="$SANDBOX/fake-opencode" \
+            OPENCODE_SKIP_CHEAPEST_CHECK=1 "$SANDBOX/.local/bin/opencode"
+          HOME="$SANDBOX" ./uninstall.sh
+          test ! -e "$SANDBOX/.local/bin/opencode"
+          test ! -e "$SANDBOX/.local/bin/cheapest-provider"
+          test ! -e "$SANDBOX/.config/opencode/bin/cheapest-provider.py"
+          test -f "$SANDBOX/.config/opencode/opencode.jsonc"

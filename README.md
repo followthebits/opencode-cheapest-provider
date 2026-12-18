@@ -43,8 +43,11 @@ Not affiliated with OpenCode or OpenRouter.
 
 ## Requirements
 
-- Python >= 3.10
-- Bash
+- Python >= 3.10. On macOS the system `python3` is often older: run
+  `brew install python@3.12` (or install from python.org). `install.sh` picks
+  the first suitable interpreter it finds, or use
+  `OPENCODE_CHEAPEST_PYTHON=/path/to/python3.12 ./install.sh`.
+- Bash (Linux, or macOS's built-in bash 3.2)
 - [OpenCode](https://opencode.ai) with an OpenRouter account/key
 - Network access to `https://openrouter.ai/api/v1` (prices are cached for 10
   minutes in `~/.cache/opencode/cheapest/`)
@@ -62,14 +65,15 @@ cd opencode-cheapest-provider
 | What | Where |
 | --- | --- |
 | checker | `~/.config/opencode/bin/cheapest-provider.py` |
+| command | `~/.local/bin/cheapest-provider` (shim using the detected Python) |
 | verify script | `~/.config/opencode/bin/verify-cheapest-provider.sh` |
 | wrapper | `~/.local/bin/opencode` |
-| PATH guard | `~/.bashrc` / `~/.zshrc` (only if `~/.local/bin` is not first) |
+| PATH guard | your shell rc (`~/.zshrc` / `~/.bashrc` / `~/.bash_profile`; created if missing) |
 
 No models are configured by default. Add one now:
 
 ```bash
-~/.config/opencode/bin/cheapest-provider.py --add https://openrouter.ai/<author>/<model>
+cheapest-provider --add https://openrouter.ai/<author>/<model>
 ```
 
 Or pass models directly to the installer:
@@ -104,9 +108,9 @@ git pull
 ./uninstall.sh
 ```
 
-This removes the checker, verify script, wrapper and the PATH block. Model
-entries in `opencode.jsonc` are left alone; remove them with
-`cheapest-provider.py --remove <url-or-slug>`.
+This removes the checker, the `cheapest-provider` command, the verify script,
+the wrapper and the PATH block. Model entries in `opencode.jsonc` are left
+alone; remove them with `cheapest-provider --remove <url-or-slug>`.
 
 ## Usage
 
@@ -131,7 +135,10 @@ model for this session: [1] 1017   [2] 1214   [a] add   [r] remove   [c] charts 
 
 The chosen model is never persisted, so nothing is remembered between
 launches. Other commands (`opencode run ...`, `opencode upgrade`, ...) pass
-straight through without running the check.
+straight through without running the check. On macOS the wrapper finds
+OpenCode in `~/.opencode/bin`, `/opt/homebrew/bin` (Apple Silicon Homebrew),
+`/usr/local/bin` and `/usr/bin`; set `OPENCODE_REAL_BIN` to point at a
+different binary.
 
 Bypass the wrapper check for one launch:
 
@@ -142,13 +149,13 @@ OPENCODE_SKIP_CHEAPEST_CHECK=1 opencode
 ### Adding and removing models
 
 ```bash
-cheapest-provider.py --add https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214
-cheapest-provider.py --add https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214/providers?sort=price
-cheapest-provider.py --add https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1214/endpoints
-cheapest-provider.py --add deepseek/deepseek-v4.1-flash-1214
+cheapest-provider --add https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214
+cheapest-provider --add https://openrouter.ai/deepseek/deepseek-v4.1-flash-1214/providers?sort=price
+cheapest-provider --add https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash-1214/endpoints
+cheapest-provider --add deepseek/deepseek-v4.1-flash-1214
 
-cheapest-provider.py --remove https://openrouter.ai/deepseek/deepseek-v4.1-flash-1017
-cheapest-provider.py --list        # configured models with cheapest endpoint and price
+cheapest-provider --remove https://openrouter.ai/deepseek/deepseek-v4.1-flash-1017
+cheapest-provider --list        # configured models with cheapest endpoint and price
 ```
 
 - The slug is extracted from any `openrouter.ai` URL (with or without
@@ -164,23 +171,23 @@ cheapest-provider.py --list        # configured models with cheapest endpoint an
 ### Checker CLI
 
 ```bash
-cheapest-provider.py                       # every model in the config
-cheapest-provider.py --model deepseek/deepseek-v4.1-flash-1214
-cheapest-provider.py --chart all --top 12  # duel + table + per-endpoint + composition
-cheapest-provider.py --chart weighted      # per-endpoint bars only
-cheapest-provider.py --chart stack         # input / cache / output cost split
-cheapest-provider.py --chart compare       # comparison table only
-cheapest-provider.py --chart none          # tables and verdicts, no charts
-cheapest-provider.py --update-config       # refresh every model's order array
-cheapest-provider.py --set-model openrouter/deepseek/deepseek-v4.1-flash-1214
-cheapest-provider.py --emit-order          # print the order array without editing
-cheapest-provider.py --json                # machine-readable output
-cheapest-provider.py --probe 3             # send tiny requests; report provider actually used
-cheapest-provider.py --ratio 0.05:0.90:0.05   # override token mix: IN:CACHE_READ:OUT
-cheapest-provider.py --ratio-per-model     # use each model's own history
-cheapest-provider.py --offline             # cached endpoint data only
-cheapest-provider.py --list-refs           # provider/model<TAB>short-label (menu helper)
-cheapest-provider.py --version
+cheapest-provider                       # every model in the config
+cheapest-provider --model deepseek/deepseek-v4.1-flash-1214
+cheapest-provider --chart all --top 12  # duel + table + per-endpoint + composition
+cheapest-provider --chart weighted      # per-endpoint bars only
+cheapest-provider --chart stack         # input / cache / output cost split
+cheapest-provider --chart compare       # comparison table only
+cheapest-provider --chart none          # tables and verdicts, no charts
+cheapest-provider --update-config       # refresh every model's order array
+cheapest-provider --set-model openrouter/deepseek/deepseek-v4.1-flash-1214
+cheapest-provider --emit-order          # print the order array without editing
+cheapest-provider --json                # machine-readable output
+cheapest-provider --probe 3             # send tiny requests; report provider actually used
+cheapest-provider --ratio 0.05:0.90:0.05   # override token mix: IN:CACHE_READ:OUT
+cheapest-provider --ratio-per-model     # use each model's own history
+cheapest-provider --offline             # cached endpoint data only
+cheapest-provider --list-refs           # provider/model<TAB>short-label (menu helper)
+cheapest-provider --version
 ```
 
 Useful flags: `--top N`, `--min-uptime PCT` (default 90, 0 disables),
@@ -274,8 +281,8 @@ also understood.
   output tokens. Use `--max-output` if your setup differs.
 - The OpenRouter key lookup supports `~/.local/share/opencode/auth.json`; for
   other credential stores use `--auth PATH` or skip `--probe`.
-- Tested on Linux; macOS should work with bash + python3 >= 3.10 but is not
-  covered by CI.
+- Linux and macOS are supported; CI runs the test suite and a sandboxed
+  install/uninstall on both Linux and macOS (with macOS's system bash 3.2).
 - Not every OpenRouter endpoint exposes cache pricing; missing cache prices
   are charged at the prompt price.
 

@@ -326,6 +326,16 @@ class DbRatioTests(unittest.TestCase):
             self.assertEqual(count, 2)
             self.assertIn("all models", source)
 
+    def test_db_path_with_spaces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spaced = Path(tmp) / "dir with spaces"
+            spaced.mkdir()
+            db = spaced / "opencode.db"
+            self.make_db(db)
+            ratio, count = cp.ratio_from_db(db, "openrouter", "deepseek/deepseek-v4.1-flash-1017")
+            self.assertEqual(count, 1)
+            self.assertAlmostEqual(ratio["cache_read"], 1000 / 1160)
+
 
 class CliTests(unittest.TestCase):
     def run_cli(self, args):

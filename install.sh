@@ -7,6 +7,7 @@
 # Optional overrides:
 #   OPENCODE_CONFIG=/path/to/opencode.jsonc
 #   OPENCODE_CHEAPEST_PROVIDER=openrouter
+#   OPENCODE_CHEAPEST_PYTHON=/path/to/python3.12
 #   OPENCODE_REAL_BIN=/path/to/real/opencode
 set -euo pipefail
 
@@ -22,10 +23,23 @@ say()  { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-command -v python3 >/dev/null 2>&1 || fail "python3 is required"
-python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' \
-    || fail "python3 >= 3.10 is required"
+python_ok() {
+    "$1" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null
+}
 
+PYTHON="${OPENCODE_CHEAPEST_PYTHON:-}"
+if [ -n "$PYTHON" ]; then
+    command -v "$PYTHON" >/dev/null 2>&1 || [ -x "$PYTHON" ] || fail "OPENCODE_CHEAPEST_PYTHON not executable: $PYTHON"
+    python_ok "$PYTHON" || fail "OPENCODE_CHEAPEST_PYTHON is not Python >= 3.10: $PYTHON"
+else
+    for candidate in python3 python3.13 python3.12 python3.11 python3.10; do
+        if command -v "$candidate" >/dev/null 2>&1 && python_ok "$candidate"; then
+            PYTHON="$(command -v "$candidate")"
+            break
+        fi
+    done
+fi
+[ -n "$PYTHON" ] || fail "python3 >= 3.10 is required (macOS: brew install python@3.12, or set OPENCODE_CHEAPEST_PYTHON)"
 [ -f "$REPO_DIR/cheapest-provider.py" ] || fail "cheapest-provider.py not found next to install.sh"
 [ -f "$REPO_DIR/wrapper.sh" ] || fail "wrapper.sh not found next to install.sh"
 [ -f "$REPO_DIR/verify.sh" ] || fail "verify.sh not found next to install.sh"
@@ -33,7 +47,8 @@ python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1
 mkdir -p "$BIN_DIR" "$(dirname "$WRAPPER")"
 
 say "installing checker to $SCRIPT"
-install -m 0755 "$REPO_DIR/cheapest-provider.py" "$SCRIPT"
+cp "$REPO_DIR/cheapest-provider.py" "$SCRIPT"
+chmod 0755 "$SCRIPT"
 
 if [ -f "$WRAPPER" ] && ! grep -q "cheapest-provider wrapper" "$WRAPPER" 2>/dev/null; then
     backup="$WRAPPER.bak.$(date +%Y%m%d-%H%M%S)"
@@ -42,18 +57,34 @@ if [ -f "$WRAPPER" ] && ! grep -q "cheapest-provider wrapper" "$WRAPPER" 2>/dev/
 fi
 
 say "installing wrapper to $WRAPPER"
-python3 - "$REPO_DIR/wrapper.sh" "$WRAPPER" "$SCRIPT" "$CONFIG" <<'PY'
+"$PYTHON" - "$REPO_DIR/wrapper.sh" "$WRAPPER" "$SCRIPT" "$CONFIG" "$PYTHON" <<'PY'
 import sys
 from pathlib import Path
 
-template, target, script, config = sys.argv[1:5]
+template, target, script, config, python = sys.argv[1:6]
 text = Path(template).read_text(encoding="utf-8")
-text = text.replace("@CHECK@", script).replace("@CONFIG@", config)
+text = text.replace("@CHECK@", script).replace("@CONFIG@", config).replace("@PYTHON@", python)
 Path(target).write_text(text, encoding="utf-8")
 PY
 chmod 0755 "$WRAPPER"
+say "python: $PYTHON"
 
-install -m 0755 "$REPO_DIR/verify.sh" "$BIN_DIR/verify-cheapest-provider.sh"
+cp "$REPO_DIR/verify.sh" "$BIN_DIR/verify-cheapest-provider.sh"
+chmod 0755 "$BIN_DIR/verify-cheapest-provider.sh"
+
+SHIM="${OPENCODE_CHEAPEST_SHIM:-$HOME/.local/bin/cheapest-provider}"
+if [ -f "$SHIM" ] && ! grep -q "cheapest-provider shim" "$SHIM" 2>/dev/null; then
+    backup="$SHIM.bak.$(date +%Y%m%d-%H%M%S)"
+    cp -p "$SHIM" "$backup"
+    warn "existing non-shim $SHIM was backed up to $backup"
+fi
+{
+    printf '%s\n' '#!/usr/bin/env bash'
+    printf '%s\n' '# cheapest-provider shim (installed by install.sh)'
+    printf 'PYTHON="${OPENCODE_CHEAPEST_PYTHON:-%s}"\n' "$PYTHON"
+    printf 'exec "$PYTHON" "%s" "$@"\n' "$SCRIPT"
+} > "$SHIM"
+chmod 0755 "$SHIM"
 
 if [ ! -f "$CONFIG" ]; then
     mkdir -p "$CONFIG_DIR"
@@ -63,7 +94,10 @@ fi
 
 install_path_block() {
     file="$1"
-    [ -f "$file" ] || return 0
+    create="${2:-0}"
+    if [ ! -f "$file" ] && [ "$create" != "1" ]; then
+        return 0
+    fi
     if grep -qF "# >>> cheapest-provider wrapper >>>" "$file" 2>/dev/null; then
         return 0
     fi
@@ -78,8 +112,17 @@ EOF
     say "updated PATH in $file"
 }
 
-install_path_block "$HOME/.bashrc"
-install_path_block "$HOME/.zshrc"
+# Update existing rc files; create the login shell's rc when none exist yet
+# (fresh macOS accounts often have no ~/.zshrc).
+SHELL_NAME="$(basename "${SHELL:-bash}")"
+install_path_block "$HOME/.bashrc" "$([ "$SHELL_NAME" = "bash" ] && echo 1 || echo 0)"
+install_path_block "$HOME/.zshrc" "$([ "$SHELL_NAME" = "zsh" ] && echo 1 || echo 0)"
+if [ -f "$HOME/.bash_profile" ]; then
+    install_path_block "$HOME/.bash_profile"
+fi
+if [ ! -f "$HOME/.bashrc" ] && [ ! -f "$HOME/.zshrc" ] && [ ! -f "$HOME/.bash_profile" ]; then
+    install_path_block "$HOME/.profile" 1
+fi
 
 if [ "$#" -gt 0 ]; then
     for model in "$@"; do
@@ -91,13 +134,14 @@ if [ "$#" -gt 0 ]; then
 else
     say ""
     say "No models were added."
-    say "Add one now:   $SCRIPT --add https://openrouter.ai/<author>/<model>"
+    say "Add one now:   cheapest-provider --add https://openrouter.ai/<author>/<model>"
     say "Or launch:     opencode   and press [a] in the menu"
 fi
 
 say ""
 say "Installed:"
 say "  checker : $SCRIPT"
+say "  command : $SHIM"
 say "  wrapper : $WRAPPER"
 say "  verify  : $BIN_DIR/verify-cheapest-provider.sh"
 say "  config  : $CONFIG"
@@ -105,9 +149,9 @@ say ""
 say "Usage:"
 say "  opencode                              # refresh orders, compare prices, pick a model"
 say "  OPENCODE_SKIP_CHEAPEST_CHECK=1 opencode"
-say "  $SCRIPT --add <openrouter-url>        # add a model and compare"
-say "  $SCRIPT --remove <url-or-slug>         # remove a model and compare"
-say "  $SCRIPT --list                         # configured models + cheapest price"
-say "  $SCRIPT --probe 2                      # verify actual routing"
+say "  cheapest-provider --add <openrouter-url>   # add a model and compare"
+say "  cheapest-provider --remove <url-or-slug>   # remove a model and compare"
+say "  cheapest-provider --list                   # configured models + cheapest price"
+say "  cheapest-provider --probe 2                # verify actual routing"
 say ""
 say "Open a new terminal (or run 'source ~/.bashrc') so the wrapper is first in PATH."

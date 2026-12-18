@@ -15,9 +15,25 @@ echo
 
 [ -f "$CONFIG" ] || fail "config not found: $CONFIG"
 [ -x "$SCRIPT" ] || fail "checker not found or not executable: $SCRIPT"
-command -v python3 >/dev/null || fail "python3 not found"
 
-python3 - "$CONFIG" "$SCRIPT" <<'PY' || fail "config is not valid JSONC or a model lacks an order array"
+python_ok() {
+    "$1" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null
+}
+
+PYTHON="${OPENCODE_CHEAPEST_PYTHON:-}"
+if [ -n "$PYTHON" ]; then
+    python_ok "$PYTHON" || fail "OPENCODE_CHEAPEST_PYTHON is not Python >= 3.10: $PYTHON"
+else
+    for candidate in python3 python3.13 python3.12 python3.11 python3.10; do
+        if command -v "$candidate" >/dev/null 2>&1 && python_ok "$candidate"; then
+            PYTHON="$(command -v "$candidate")"
+            break
+        fi
+    done
+fi
+[ -n "$PYTHON" ] || fail "python3 >= 3.10 is required"
+
+"$PYTHON" - "$CONFIG" "$SCRIPT" <<'PY' || fail "config is not valid JSONC or a model lacks an order array"
 import importlib.util
 import sys
 from pathlib import Path
@@ -44,14 +60,14 @@ if missing:
 PY
 ok "config parses and every model has an order"
 
-if [ -z "$("$SCRIPT" --config "$CONFIG" --list-refs 2>/dev/null)" ]; then
+if [ -z "$("$PYTHON" "$SCRIPT" --config "$CONFIG" --list-refs 2>/dev/null)" ]; then
     ok "no models configured yet (use --add or press [a] in the opencode menu)"
     exit 0
 fi
 
 echo
 rc=0
-"$SCRIPT" --config "$CONFIG" --top 8 || rc=$?
+"$PYTHON" "$SCRIPT" --config "$CONFIG" --top 8 || rc=$?
 echo
 if [ "$rc" -eq 0 ]; then
     ok "every configured model matches its weighted cheapest"

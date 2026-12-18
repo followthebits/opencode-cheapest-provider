@@ -50,7 +50,7 @@ TIER_PRIORITY = "priority"
 # OpenCode sends max_completion_tokens=256000 for this setup. Endpoints that
 # cannot produce that many tokens are removed by OpenRouter before routing.
 OPENCODE_MAX_OUTPUT = 256_000
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 
 
 # --------------------------------------------------------------------------
@@ -888,7 +888,7 @@ def _db_mix(db_path: Path, provider: str, extra_where: str = "", params: tuple =
         )
     """
     try:
-        db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+        db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=10)
         try:
             count, inp, out, reasoning, cache_read, cache_write = db.execute(
                 sql, (provider, *params)
